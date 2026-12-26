@@ -5,6 +5,7 @@ import type {
   AppSettingsUpdate,
   Blueprint3D,
   DiscoveredPrinter,
+  GeminiModelsResponse,
   GeminiTestResult,
   LibraryItem,
   PrinterStatus,
@@ -56,6 +57,12 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ apiKey, model }),
+    }),
+  listGeminiModels: (apiKey?: string) =>
+    jsonFetch<GeminiModelsResponse>('/api/ai/gemini-models', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ apiKey }),
     }),
 
   sliceStl: (stlBytes: Uint8Array, filename: string, settings: SliceSettings) => {

@@ -3,7 +3,7 @@ import multer from 'multer';
 import QRCode from 'qrcode';
 import type { AppSettingsUpdate, SliceSettings } from '../../../shared/types.js';
 import { createSliceSettings } from '../../../shared/presets.js';
-import { generateWithAi, testGeminiConnection } from '../ai/llmGenerator.js';
+import { generateWithAi, listAvailableGeminiModels, testGeminiConnection } from '../ai/llmGenerator.js';
 import { hasMesh3dProvider, pollMesh3dJob, startMesh3dJob } from '../ai/mesh3dApi.js';
 import { sanitizeBlueprint } from '../ai/blueprintSchema.js';
 import { getPublicSettings, loadSettings, saveSettings, updateSettings } from '../config/settingsStore.js';
@@ -163,6 +163,13 @@ export function createApiRouter(getPort: () => number): Router {
       ? req.body.model.trim()
       : (s.geminiModel || 'gemini-helium');
     res.json(await testGeminiConnection(apiKey, model));
+  });
+
+  router.post('/ai/gemini-models', async (req, res) => {
+    const s = loadSettings();
+    const typedKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+    const apiKey = typedKey || s.geminiApiKey;
+    res.json(await listAvailableGeminiModels(apiKey));
   });
 
   // --- Model Inspect & Auto-Fit Upload Helper ---

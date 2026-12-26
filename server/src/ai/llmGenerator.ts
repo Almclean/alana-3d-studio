@@ -3,6 +3,7 @@ import type {
   AiGenerateResponse,
   Blueprint3D,
   DoodleModel,
+  GeminiModelsResponse,
   GeminiTestResult,
   VoxelModel,
 } from '../../../shared/types.js';
@@ -16,7 +17,8 @@ export const DEFAULT_GEMINI_MODELS = [
   'gemini-3.8-flash',
   'gemini-3.6-flash',
   'gemini-3.1-flash-lite',
-  'gemini-2.5-flash',
+  'gemini-4-hydrogen',
+  'gemini-2.5-flash-lite',
 ] as const;
 
 const NON_TEXT_MODEL_PATTERN =
@@ -177,9 +179,10 @@ async function callGeminiSingleModel(
 
 function modelFamilyRank(id: string): number {
   if (id.includes('helium')) return 0;
-  if (id.includes('flash-lite')) return 1;
-  if (id.includes('flash')) return 2;
-  return 3;
+  if (id.startsWith('gemini-4-')) return 1;
+  if (id.includes('flash-lite')) return 2;
+  if (id.includes('flash')) return 3;
+  return 4;
 }
 
 function parseVersionTuple(id: string): [number, number] {
@@ -191,41 +194,63 @@ function parseVersionTuple(id: string): [number, number] {
 interface GeminiModelsListJson {
   models?: Array<{
     name?: string;
+    displayName?: string;
     supportedGenerationMethods?: string[];
   }>;
 }
 
-async function discoverGeminiModels(apiKey: string, excludeSet: Set<string>): Promise<string[]> {
+export async function listAvailableGeminiModels(apiKey: string): Promise<GeminiModelsResponse> {
+  const cleanKey = (apiKey || '').trim();
+  if (!cleanKey) {
+    return { ok: false, models: [], error: 'Enter a Gemini API key first (or save one).' };
+  }
   try {
     const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=100', {
       method: 'GET',
-      headers: { 'x-goog-api-key': apiKey },
+      headers: { 'x-goog-api-key': cleanKey },
       signal: AbortSignal.timeout(10000),
     });
-    if (!res.ok) return [];
+    if (!res.ok) {
+      return { ok: false, models: [], error: await parseApiError(res, 'Gemini') };
+    }
     const data = await res.json() as GeminiModelsListJson;
-    const candidates = (data.models ?? [])
-      .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
-      .map((m) => normalizeModelId(m.name || ''))
-      .filter((id) => id.startsWith('gemini-') && !excludeSet.has(id) && !NON_TEXT_MODEL_PATTERN.test(id));
+    const byId = new Map<string, { id: string; displayName: string }>();
+    for (const m of data.models ?? []) {
+      if (!Array.isArray(m.supportedGenerationMethods) || !m.supportedGenerationMethods.includes('generateContent')) {
+        continue;
+      }
+      const id = normalizeModelId(m.name || '');
+      if (!id.startsWith('gemini-') || NON_TEXT_MODEL_PATTERN.test(id) || byId.has(id)) {
+        continue;
+      }
+      byId.set(id, { id, displayName: (m.displayName || '').trim() || id });
+    }
 
-    const unique = Array.from(new Set(candidates));
-    unique.sort((a, b) => {
-      const famDiff = modelFamilyRank(a) - modelFamilyRank(b);
+    const sorted = Array.from(byId.values()).sort((a, b) => {
+      const famDiff = modelFamilyRank(a.id) - modelFamilyRank(b.id);
       if (famDiff !== 0) return famDiff;
-      const aUnstable = /-(exp|preview)/i.test(a) ? 1 : 0;
-      const bUnstable = /-(exp|preview)/i.test(b) ? 1 : 0;
+      const aUnstable = /-(exp|preview)/i.test(a.id) ? 1 : 0;
+      const bUnstable = /-(exp|preview)/i.test(b.id) ? 1 : 0;
       if (aUnstable !== bUnstable) return aUnstable - bUnstable;
-      const [aMaj, aMin] = parseVersionTuple(a);
-      const [bMaj, bMin] = parseVersionTuple(b);
+      const [aMaj, aMin] = parseVersionTuple(a.id);
+      const [bMaj, bMin] = parseVersionTuple(b.id);
       if (bMaj !== aMaj) return bMaj - aMaj;
       if (bMin !== aMin) return bMin - aMin;
-      return a.localeCompare(b);
+      return a.id.localeCompare(b.id);
     });
-    return unique.slice(0, 3);
-  } catch {
-    return [];
+    return { ok: true, models: sorted };
+  } catch (e) {
+    return { ok: false, models: [], error: e instanceof Error ? e.message : 'Could not fetch Gemini models.' };
   }
+}
+
+async function discoverGeminiModels(apiKey: string, excludeSet: Set<string>): Promise<string[]> {
+  const res = await listAvailableGeminiModels(apiKey);
+  if (!res.ok) return [];
+  return res.models
+    .map((m) => m.id)
+    .filter((id) => !excludeSet.has(id))
+    .slice(0, 3);
 }
 
 export interface CallGeminiOptions {

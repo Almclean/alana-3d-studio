@@ -272,6 +272,17 @@ export interface GeminiTestResult {
   message: string;
 }
 
+export interface GeminiModelOption {
+  id: string;
+  displayName: string;
+}
+
+export interface GeminiModelsResponse {
+  ok: boolean;
+  models: GeminiModelOption[];
+  error?: string;
+}
+
 export interface AiJobStatus {
   jobId: string;
   provider: 'meshy' | 'tripo';

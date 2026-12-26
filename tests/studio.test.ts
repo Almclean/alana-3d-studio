@@ -14,6 +14,7 @@ import { TINA2_PLUS_SPECS } from '../server/dist/shared/types.js';
 import {
   clearGeminiModelCache,
   DEFAULT_GEMINI_MODELS,
+  listAvailableGeminiModels,
   testGeminiConnection,
 } from '../server/dist/server/src/ai/llmGenerator.js';
 import { composeOfflineBlueprint, composeOfflineDoodle, composeOfflineVoxel } from '../server/dist/server/src/ai/offlineComposer.js';
@@ -224,6 +225,17 @@ test('Express API endpoints work end-to-end', async () => {
     assert.equal(geminiTest.ok, false);
     assert.ok(geminiTest.message.length > 0);
 
+    const geminiModelsRes = await fetch(`${base}/api/ai/gemini-models`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ apiKey: '' }),
+    });
+    assert.equal(geminiModelsRes.status, 200);
+    const geminiModels = await geminiModelsRes.json() as { ok: boolean; models: unknown[]; error?: string };
+    assert.equal(geminiModels.ok, false);
+    assert.deepEqual(geminiModels.models, []);
+    assert.ok(geminiModels.error && geminiModels.error.length > 0);
+
     const cubeBase64 = makeCubeStl(20).toString('base64');
     const slice = await (await fetch(`${base}/api/slice`, {
       method: 'POST',
@@ -366,5 +378,32 @@ test('Gemini client stops immediately on invalid API key 400 and surfaces Google
   } finally {
     globalThis.fetch = originalFetch;
     clearGeminiModelCache();
+  }
+});
+
+test('listAvailableGeminiModels filters non-text models, strips models/ prefix, and ranks helium first', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify({
+    models: [
+      { name: 'models/gemini-embedding-2', displayName: 'Gemini Embedding 2', supportedGenerationMethods: ['embedContent'] },
+      { name: 'models/gemini-3.8-flash-tts', displayName: 'Gemini 3.8 Flash TTS', supportedGenerationMethods: ['generateContent'] },
+      { name: 'models/gemini-3.1-flash-image', displayName: 'Nano Banana 2', supportedGenerationMethods: ['generateContent'] },
+      { name: 'models/gemini-live-1', displayName: 'Gemini Live 1', supportedGenerationMethods: ['generateContent'] },
+      { name: 'models/gemini-3.5-flash-lite', displayName: 'Gemini 3.5 Flash-Lite', supportedGenerationMethods: ['generateContent'] },
+      { name: 'models/gemini-4-neon', displayName: 'Gemini 4 Neon', supportedGenerationMethods: ['generateContent'] },
+      { name: 'models/gemini-3.8-flash', displayName: 'Gemini 3.8 Flash', supportedGenerationMethods: ['generateContent'] },
+      { name: 'models/gemini-helium', displayName: 'Gemini Helium', supportedGenerationMethods: ['generateContent'] },
+    ],
+  }), { status: 200, headers: { 'Content-Type': 'application/json' } })) as typeof fetch;
+
+  try {
+    const res = await listAvailableGeminiModels('test-key-789');
+    assert.equal(res.ok, true);
+    assert.deepEqual(
+      res.models.map((m) => m.id),
+      ['gemini-helium', 'gemini-4-neon', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'],
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });

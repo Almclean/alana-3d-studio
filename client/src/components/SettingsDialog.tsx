@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Radar, Sparkles, Upload, Wifi, X } from 'lucide-react';
-import type { AppSettingsPublic, DiscoveredPrinter, GeminiTestResult } from '@shared/types';
+import { Radar, RefreshCw, Sparkles, Upload, Wifi, X } from 'lucide-react';
+import type { AppSettingsPublic, DiscoveredPrinter, GeminiModelOption, GeminiTestResult } from '@shared/types';
 import { api } from '../lib/api';
 import { useDialogLightDismiss } from '../lib/dialogUtils';
 
@@ -12,15 +12,44 @@ interface SettingsDialogProps {
   onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
-const GEMINI_MODEL_OPTIONS = [
-  { value: 'gemini-helium', label: 'Gemini Helium (Recommended)' },
-  { value: 'auto', label: 'Auto — Helium with Fallback' },
-  { value: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (Fast & Free Tier)' },
-  { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
-  { value: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash' },
-  { value: 'gemini-4-neon', label: 'Gemini 4 Neon (Paid)' },
-  { value: 'gemini-4-carbon', label: 'Gemini 4 Carbon (Paid)' },
+const GEMINI_MODEL_GROUPS = [
+  {
+    label: 'Recommended',
+    options: [
+      { value: 'gemini-helium', label: 'Gemini Helium (Default)' },
+      { value: 'auto', label: 'Auto — Helium with Fallback' },
+    ],
+  },
+  {
+    label: 'Gemini 4',
+    options: [
+      { value: 'gemini-4-neon', label: 'Gemini 4 Neon (Frontier Fast)' },
+      { value: 'gemini-4-carbon', label: 'Gemini 4 Carbon (Strongest Reasoning)' },
+      { value: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' },
+    ],
+  },
+  {
+    label: 'Gemini 3',
+    options: [
+      { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
+      { value: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash' },
+      { value: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (Fastest & Lowest Cost)' },
+      { value: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash-Lite' },
+      { value: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro (Preview)' },
+      { value: 'gemini-3-flash-preview', label: 'Gemini 3 Flash (Preview)' },
+    ],
+  },
+  {
+    label: 'Legacy (Existing Accounts)',
+    options: [
+      { value: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite' },
+    ],
+  },
 ] as const;
+
+const KNOWN_GEMINI_MODEL_IDS = new Set<string>(
+  GEMINI_MODEL_GROUPS.flatMap((g) => g.options.map((o) => o.value)),
+);
 
 export function SettingsDialog({ open, onClose, settings, onSaved, onToast }: SettingsDialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -43,6 +72,8 @@ export function SettingsDialog({ open, onClose, settings, onSaved, onToast }: Se
   const [discovered, setDiscovered] = useState<DiscoveredPrinter[]>([]);
   const [testResult, setTestResult] = useState<{ ok: boolean; tip: string; sdFreeMb: number | null } | null>(null);
   const [testingGemini, setTestingGemini] = useState(false);
+  const [loadingGeminiModels, setLoadingGeminiModels] = useState(false);
+  const [extraGeminiModels, setExtraGeminiModels] = useState<GeminiModelOption[]>([]);
   const [geminiTestResult, setGeminiTestResult] = useState<GeminiTestResult | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -63,6 +94,7 @@ export function SettingsDialog({ open, onClose, settings, onSaved, onToast }: Se
       }
       setTestResult(null);
       setGeminiTestResult(null);
+      setExtraGeminiModels([]);
       setDiscovered([]);
       dialog.showModal();
     } else if (!open && dialog.open) {
@@ -108,6 +140,28 @@ export function SettingsDialog({ open, onClose, settings, onSaved, onToast }: Se
       setGeminiTestResult({ ok: false, message: e instanceof Error ? e.message : 'Gemini test failed' });
     } finally {
       setTestingGemini(false);
+    }
+  };
+
+  const handleRefreshGeminiModels = async () => {
+    setLoadingGeminiModels(true);
+    setGeminiTestResult(null);
+    try {
+      const r = await api.listGeminiModels(geminiKey.trim() || undefined);
+      if (!r.ok) {
+        setGeminiTestResult({ ok: false, message: r.error || 'Could not load Gemini models.' });
+        return;
+      }
+      const extras = r.models.filter((m) => !KNOWN_GEMINI_MODEL_IDS.has(m.id));
+      setExtraGeminiModels(extras);
+      setGeminiTestResult({
+        ok: true,
+        message: `Found ${r.models.length} text model(s) available on your Gemini key${extras.length ? ` (${extras.length} extra added to dropdown)` : ''}.`,
+      });
+    } catch (e) {
+      setGeminiTestResult({ ok: false, message: e instanceof Error ? e.message : 'Could not load Gemini models.' });
+    } finally {
+      setLoadingGeminiModels(false);
     }
   };
 
@@ -328,9 +382,23 @@ export function SettingsDialog({ open, onClose, settings, onSaved, onToast }: Se
                   setGeminiTestResult(null);
                 }}
               >
-                {GEMINI_MODEL_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                {GEMINI_MODEL_GROUPS.map((group) => (
+                  <optgroup key={group.label} label={group.label}>
+                    {group.options.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
+                  </optgroup>
                 ))}
+                {extraGeminiModels.length > 0 && (
+                  <optgroup label="From Your API Key">
+                    {extraGeminiModels.map((m) => (
+                      <option key={m.id} value={m.id}>{m.displayName !== m.id ? `${m.displayName} (${m.id})` : m.id}</option>
+                    ))}
+                  </optgroup>
+                )}
+                {!KNOWN_GEMINI_MODEL_IDS.has(geminiModel) && !extraGeminiModels.some((m) => m.id === geminiModel) && (
+                  <option value={geminiModel}>{geminiModel}</option>
+                )}
               </select>
             </div>
           </div>
@@ -344,6 +412,15 @@ export function SettingsDialog({ open, onClose, settings, onSaved, onToast }: Se
             >
               <Sparkles size={16} aria-hidden="true" />
               {testingGemini ? 'Testing Gemini…' : 'Test Gemini Key'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-soft"
+              disabled={loadingGeminiModels || (!geminiKey.trim() && !settings?.aiKeys.gemini)}
+              onClick={handleRefreshGeminiModels}
+            >
+              <RefreshCw size={15} aria-hidden="true" />
+              {loadingGeminiModels ? 'Loading…' : 'Refresh Models'}
             </button>
           </div>
 

@@ -32,7 +32,7 @@ export function AiMakerPanel({ settings, onResult, onRemix, onToast, currentProm
   const hasCloudLlm = Boolean(settings?.aiKeys.gemini || settings?.aiKeys.openai);
   const hasMesh3d = Boolean(settings?.aiKeys.meshy || settings?.aiKeys.tripo);
   const engineLabel = hasCloudLlm
-    ? settings?.aiKeys.gemini ? 'Gemini AI + Smart Composer' : 'OpenAI + Smart Composer'
+    ? settings?.aiKeys.gemini ? `Gemini (${settings.geminiModel || 'gemini-helium'})` : 'OpenAI + Smart Composer'
     : 'Built-in Smart Composer';
 
   const runGenerate = async (text: string, targetStyle = style, useMesh3d = false) => {
