@@ -453,41 +453,52 @@ export function Viewport3D({
     }
   }, [voxelInteraction.active, voxelInteraction.voxels, voxelInteraction.voxelSize, viewMode]);
 
-  // Build color-coded 3D layer preview toolpaths
-  const layerObjects = useMemo(() => {
+  // Pre-build color-coded 3D layer preview toolpaths ONCE per slice preview
+  const layerBundle = useMemo(() => {
     if (!preview || preview.layers.length === 0) return null;
+    const wallsPts: number[] = [];
+    const infillPts: number[] = [];
+    const supportPts: number[] = [];
+    const brimPts: number[] = [];
+
+    const wallsCounts: number[] = [];
+    const infillCounts: number[] = [];
+    const supportCounts: number[] = [];
+    const brimCounts: number[] = [];
+
+    const pushSegs = (arr: number[], z: number, target: number[]) => {
+      for (let j = 0; j < arr.length; j += 4) {
+        const p0 = printerToThree(arr[j], arr[j + 1], z);
+        const p1 = printerToThree(arr[j + 2], arr[j + 3], z);
+        target.push(p0[0], p0[1], p0[2], p1[0], p1[1], p1[2]);
+      }
+    };
+
+    for (let i = 0; i < preview.layers.length; i++) {
+      const l = preview.layers[i];
+      pushSegs(l.walls, l.z, wallsPts);
+      pushSegs(l.infill, l.z, infillPts);
+      pushSegs(l.support, l.z, supportPts);
+      pushSegs(l.brim, l.z, brimPts);
+      wallsCounts.push(wallsPts.length / 3);
+      infillCounts.push(infillPts.length / 3);
+      supportCounts.push(supportPts.length / 3);
+      brimCounts.push(brimPts.length / 3);
+    }
+
     const buildBuf = (pts: number[]) => {
       const g = new THREE.BufferGeometry();
       g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
       return g;
     };
-    const wallsPts: number[] = [];
-    const infillPts: number[] = [];
-    const supportPts: number[] = [];
-    const brimPts: number[] = [];
-    const limit = Math.min(maxVisibleLayer, preview.layers.length);
 
-    for (let i = 0; i < limit; i++) {
-      const l = preview.layers[i];
-      const pushSegs = (arr: number[], target: number[]) => {
-        for (let j = 0; j < arr.length; j += 4) {
-          const p0 = printerToThree(arr[j], arr[j + 1], l.z);
-          const p1 = printerToThree(arr[j + 2], arr[j + 3], l.z);
-          target.push(p0[0], p0[1], p0[2], p1[0], p1[1], p1[2]);
-        }
-      };
-      pushSegs(l.walls, wallsPts);
-      pushSegs(l.infill, infillPts);
-      pushSegs(l.support, supportPts);
-      pushSegs(l.brim, brimPts);
-    }
     return {
-      walls: buildBuf(wallsPts),
-      infill: buildBuf(infillPts),
-      support: buildBuf(supportPts),
-      brim: buildBuf(brimPts),
+      walls: { geo: buildBuf(wallsPts), counts: wallsCounts },
+      infill: { geo: buildBuf(infillPts), counts: infillCounts },
+      support: { geo: buildBuf(supportPts), counts: supportCounts },
+      brim: { geo: buildBuf(brimPts), counts: brimCounts },
     };
-  }, [preview, maxVisibleLayer]);
+  }, [preview]);
 
   useEffect(() => {
     const ctx = sceneRef.current;
@@ -495,24 +506,45 @@ export function Viewport3D({
     const grp = ctx.layerGroup;
     while (grp.children.length > 0) {
       const child = grp.children.pop() as THREE.LineSegments;
-      child.geometry.dispose();
       (child.material as THREE.Material).dispose();
     }
-    grp.visible = viewMode === 'layers' && Boolean(layerObjects);
-    if (!layerObjects || viewMode !== 'layers') return;
+    grp.visible = viewMode === 'layers' && Boolean(layerBundle);
+    if (!layerBundle) return;
 
     const addLines = (geo: THREE.BufferGeometry, color: string, opacity = 0.95) => {
-      if (geo.getAttribute('position').count === 0) {
-        geo.dispose();
-        return;
-      }
-      grp.add(new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color, transparent: opacity < 1, opacity })));
+      if (geo.getAttribute('position').count === 0) return;
+      const lines = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color, transparent: opacity < 1, opacity }));
+      lines.frustumCulled = false;
+      grp.add(lines);
     };
-    addLines(layerObjects.walls, '#e84855', 0.96);
-    addLines(layerObjects.infill, '#f59e0b', 0.68);
-    addLines(layerObjects.support, '#8b5cf6', 0.7);
-    addLines(layerObjects.brim, '#0d8c63', 0.85);
-  }, [layerObjects, viewMode]);
+    addLines(layerBundle.walls.geo, '#e84855', 0.96);
+    addLines(layerBundle.infill.geo, '#f59e0b', 0.68);
+    addLines(layerBundle.support.geo, '#8b5cf6', 0.7);
+    addLines(layerBundle.brim.geo, '#0d8c63', 0.85);
+
+    return () => {
+      while (grp.children.length > 0) {
+        const child = grp.children.pop() as THREE.LineSegments;
+        (child.material as THREE.Material).dispose();
+      }
+      layerBundle.walls.geo.dispose();
+      layerBundle.infill.geo.dispose();
+      layerBundle.support.geo.dispose();
+      layerBundle.brim.geo.dispose();
+    };
+  }, [layerBundle]);
+
+  useEffect(() => {
+    const ctx = sceneRef.current;
+    if (!ctx) return;
+    ctx.layerGroup.visible = viewMode === 'layers' && Boolean(layerBundle);
+    if (!layerBundle) return;
+    const idx = Math.max(0, Math.min(maxVisibleLayer, layerBundle.walls.counts.length) - 1);
+    layerBundle.walls.geo.setDrawRange(0, layerBundle.walls.counts[idx] ?? 0);
+    layerBundle.infill.geo.setDrawRange(0, layerBundle.infill.counts[idx] ?? 0);
+    layerBundle.support.geo.setDrawRange(0, layerBundle.support.counts[idx] ?? 0);
+    layerBundle.brim.geo.setDrawRange(0, layerBundle.brim.counts[idx] ?? 0);
+  }, [layerBundle, maxVisibleLayer, viewMode]);
 
   return (
     <section className="card viewport-card" aria-label="3D build plate preview">

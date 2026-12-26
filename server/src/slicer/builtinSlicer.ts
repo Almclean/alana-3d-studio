@@ -1,12 +1,9 @@
 import {
   Clipper,
-  Clipper64,
-  ClipType,
   EndType,
   FillRule,
   JoinType,
   Point64,
-  type Path64,
   type Paths64,
 } from 'clipper2-js';
 import {
@@ -22,6 +19,10 @@ import { computeMeshStats, getMeshBounds, type ParsedMesh } from './stlParser.js
 const SCALE = 1000; // mm -> microns (integer precision for Clipper2)
 const FILAMENT_AREA_MM2 = Math.PI * Math.pow(TINA2_PLUS_SPECS.filamentDiameter / 2, 2);
 
+const SUP_CELL_MM = 0.5;
+const SUP_GW = Math.round(TINA2_PLUS_SPECS.bedX / SUP_CELL_MM); // 200
+const SUP_GH = Math.round(TINA2_PLUS_SPECS.bedY / SUP_CELL_MM); // 220
+
 interface Pt2 {
   x: number;
   y: number;
@@ -31,6 +32,13 @@ interface Seg2 {
   a: Pt2;
   b: Pt2;
   used: boolean;
+}
+
+interface GridBounds {
+  minR: number;
+  maxR: number;
+  minC: number;
+  maxC: number;
 }
 
 function quantizeKey(x: number, y: number): string {
@@ -137,55 +145,283 @@ function sliceTrianglesAtZ(positions: Float32Array, triIndices: number[], zPlane
 
   // Union with NonZero cleanly fuses overlapping sub-meshes (crucial for Blueprint3D!)
   try {
-    const simplified = Clipper.simplifyPaths(rawPaths, 12, true);
+    const simplified = Clipper.simplifyPaths(rawPaths, 25, true);
     const unioned = Clipper.Union(simplified, [], FillRule.NonZero);
-    return unioned.filter((p) => p.length >= 3 && Math.abs(Clipper.area(p)) > SCALE * SCALE * 0.08);
+    const cleaned = Clipper.simplifyPaths(unioned, 25, true);
+    return cleaned.filter((p) => p.length >= 3 && Math.abs(Clipper.area(p)) > SCALE * SCALE * 0.08);
   } catch {
     return Clipper.Union(rawPaths, [], FillRule.EvenOdd).filter((p) => p.length >= 3);
   }
 }
 
-function generateHatchLines(region: Paths64, spacingMm: number, angleDeg: number): Paths64 {
+// Fast analytical rotated scanline hatcher returning mm segments directly
+function generateHatchLines(region: Paths64, spacingMm: number, angleDeg: number): Array<[Pt2, Pt2]> {
   if (region.length === 0) return [];
-  const bounds = Clipper.getBoundsPaths(region);
-  const cx = (bounds.left + bounds.right) / 2;
-  const cy = (bounds.top + bounds.bottom) / 2;
-  const diag = Math.hypot(bounds.right - bounds.left, bounds.bottom - bounds.top) * 0.58 + 2000;
-  const spacing = Math.max(Math.round(spacingMm * SCALE), 380);
   const rad = (angleDeg * Math.PI) / 180;
-  const cos = Math.cos(rad), sin = Math.sin(rad);
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const spacing = Math.max(spacingMm * SCALE, 380);
+  const jitter = 0.371;
 
-  const lines: Paths64 = [];
-  for (let u = -diag; u <= diag; u += spacing) {
-    const x1 = cx + u * (-sin) - diag * cos;
-    const y1 = cy + u * cos - diag * sin;
-    const x2 = cx + u * (-sin) + diag * cos;
-    const y2 = cy + u * cos + diag * sin;
-    lines.push([
-      new Point64(Math.round(x1), Math.round(y1)),
-      new Point64(Math.round(x2), Math.round(y2)),
-    ]);
+  let uMin = Infinity;
+  let uMax = -Infinity;
+  const edges: number[] = [];
+
+  for (const path of region) {
+    const n = path.length;
+    if (n < 3) continue;
+    for (let i = 0; i < n; i++) {
+      const a = path[i];
+      const b = path[(i + 1) % n];
+      // Rotate into (u, v): u perpendicular to hatch lines, v along hatch lines
+      const ua = -a.x * sin + a.y * cos;
+      const va = a.x * cos + a.y * sin;
+      const ub = -b.x * sin + b.y * cos;
+      const vb = b.x * cos + b.y * sin;
+      if (ua < uMin) uMin = ua;
+      if (ua > uMax) uMax = ua;
+      if (ua !== ub) {
+        if (ua < ub) edges.push(ua, va, ub, vb);
+        else edges.push(ub, vb, ua, va);
+      }
+    }
   }
 
-  const c = new Clipper64();
-  c.addOpenSubjectPaths(lines);
-  c.addClipPaths(region);
-  const closedOut: Paths64 = [];
-  const openOut: Paths64 = [];
-  c.execute(ClipType.Intersection, FillRule.NonZero, closedOut, openOut);
+  if (edges.length === 0 || !Number.isFinite(uMin)) return [];
+  const firstIdx = Math.ceil(uMin / spacing - jitter);
+  const lastIdx = Math.floor(uMax / spacing - jitter);
+  if (lastIdx < firstIdx) return [];
 
-  // Sort in serpentine order for fast low-travel printing
-  openOut.sort((a, b) => {
-    const pa = a[0];
-    const pb = b[0];
-    const ua = -pa.x * sin + pa.y * cos;
-    const ub = -pb.x * sin + pb.y * cos;
-    return ua - ub;
-  });
-  for (let i = 1; i < openOut.length; i += 2) {
-    openOut[i].reverse();
+  const count = lastIdx - firstIdx + 1;
+  const buckets: number[][] = Array.from({ length: count }, () => []);
+
+  for (let e = 0; e < edges.length; e += 4) {
+    const u0 = edges[e];
+    const v0 = edges[e + 1];
+    const u1 = edges[e + 2];
+    const v1 = edges[e + 3];
+    const i0 = Math.max(firstIdx, Math.ceil(u0 / spacing - jitter));
+    const i1 = Math.min(lastIdx, Math.ceil(u1 / spacing - jitter) - 1);
+    if (i1 < i0) continue;
+    const slope = (v1 - v0) / (u1 - u0);
+    for (let idx = i0; idx <= i1; idx++) {
+      const u = (idx + jitter) * spacing;
+      // Half-open [u0, u1) guarantees even crossing counts across shared vertices
+      if (u >= u0 && u < u1) {
+        buckets[idx - firstIdx].push(v0 + (u - u0) * slope);
+      }
+    }
   }
-  return openOut.filter((seg) => seg.length >= 2);
+
+  const out: Array<[Pt2, Pt2]> = [];
+  for (let b = 0; b < count; b++) {
+    const vs = buckets[b];
+    if (vs.length < 2) continue;
+    vs.sort((x, y) => x - y);
+    const u = (firstIdx + b + jitter) * spacing;
+    const reverse = (b & 1) === 1;
+    const pairs: Array<[number, number]> = [];
+    for (let j = 0; j + 1 < vs.length; j += 2) {
+      const v0 = vs[j];
+      const v1 = vs[j + 1];
+      if (v1 - v0 < 150) continue;
+      pairs.push([v0, v1]);
+    }
+    if (reverse) pairs.reverse();
+    for (const [v0, v1] of pairs) {
+      const vStart = reverse ? v1 : v0;
+      const vEnd = reverse ? v0 : v1;
+      out.push([
+        { x: (vStart * cos - u * sin) / SCALE, y: (vStart * sin + u * cos) / SCALE },
+        { x: (vEnd * cos - u * sin) / SCALE, y: (vEnd * sin + u * cos) / SCALE },
+      ]);
+    }
+  }
+  return out;
+}
+
+function rasterizePolysToGrid(polys: Paths64, grid: Uint8Array): GridBounds | null {
+  grid.fill(0);
+  if (polys.length === 0) return null;
+
+  let yMinMm = Infinity;
+  let yMaxMm = -Infinity;
+  const edges: number[] = [];
+
+  for (const path of polys) {
+    const n = path.length;
+    if (n < 3) continue;
+    for (let i = 0; i < n; i++) {
+      const a = path[i];
+      const b = path[(i + 1) % n];
+      const ax = a.x / SCALE;
+      const ay = a.y / SCALE;
+      const bx = b.x / SCALE;
+      const by = b.y / SCALE;
+      if (ay < yMinMm) yMinMm = ay;
+      if (ay > yMaxMm) yMaxMm = ay;
+      if (ay !== by) {
+        if (ay < by) edges.push(ax, ay, bx, by);
+        else edges.push(bx, by, ax, ay);
+      }
+    }
+  }
+
+  if (edges.length === 0 || !Number.isFinite(yMinMm)) return null;
+  const rStart = Math.max(0, Math.ceil(yMinMm / SUP_CELL_MM - 0.5));
+  const rEnd = Math.min(SUP_GH - 1, Math.floor(yMaxMm / SUP_CELL_MM - 0.5));
+  if (rEnd < rStart) return null;
+
+  const rowCrossings: number[][] = Array.from({ length: rEnd - rStart + 1 }, () => []);
+  for (let e = 0; e < edges.length; e += 4) {
+    const x0 = edges[e];
+    const y0 = edges[e + 1];
+    const x1 = edges[e + 2];
+    const y1 = edges[e + 3];
+    const i0 = Math.max(rStart, Math.ceil(y0 / SUP_CELL_MM - 0.5));
+    const i1 = Math.min(rEnd, Math.ceil(y1 / SUP_CELL_MM - 0.5) - 1);
+    if (i1 < i0) continue;
+    const slope = (x1 - x0) / (y1 - y0);
+    for (let r = i0; r <= i1; r++) {
+      const y = (r + 0.5) * SUP_CELL_MM;
+      if (y >= y0 && y < y1) {
+        rowCrossings[r - rStart].push(x0 + (y - y0) * slope);
+      }
+    }
+  }
+
+  let minR = SUP_GH;
+  let maxR = -1;
+  let minC = SUP_GW;
+  let maxC = -1;
+  for (let r = rStart; r <= rEnd; r++) {
+    const xs = rowCrossings[r - rStart];
+    if (xs.length < 2) continue;
+    xs.sort((a, b) => a - b);
+    const rowOff = r * SUP_GW;
+    for (let j = 0; j + 1 < xs.length; j += 2) {
+      const c0 = Math.max(0, Math.ceil(xs[j] / SUP_CELL_MM - 0.5));
+      const c1 = Math.min(SUP_GW - 1, Math.floor(xs[j + 1] / SUP_CELL_MM - 0.5));
+      if (c1 < c0) continue;
+      if (r < minR) minR = r;
+      if (r > maxR) maxR = r;
+      if (c0 < minC) minC = c0;
+      if (c1 > maxC) maxC = c1;
+      for (let c = c0; c <= c1; c++) grid[rowOff + c] = 1;
+    }
+  }
+  return maxR >= minR ? { minR, maxR, minC, maxC } : null;
+}
+
+function hasNeighborOccupied(grid: Uint8Array, r: number, c: number, radius: number): boolean {
+  const r0 = Math.max(0, r - radius);
+  const r1 = Math.min(SUP_GH - 1, r + radius);
+  const c0 = Math.max(0, c - radius);
+  const c1 = Math.min(SUP_GW - 1, c + radius);
+  for (let rr = r0; rr <= r1; rr++) {
+    const off = rr * SUP_GW;
+    for (let cc = c0; cc <= c1; cc++) {
+      if (grid[off + cc]) return true;
+    }
+  }
+  return false;
+}
+
+function buildSupportSegments(slicePolys: Paths64[]): Array<Array<[Pt2, Pt2]>> {
+  const n = slicePolys.length;
+  const out: Array<Array<[Pt2, Pt2]>> = Array.from({ length: n }, () => []);
+  if (n <= 2) return out;
+
+  const downMask = new Uint8Array(SUP_GW * SUP_GH);
+  let maskBounds: GridBounds | null = null;
+  let currGrid = new Uint8Array(SUP_GW * SUP_GH);
+  let prevGrid = new Uint8Array(SUP_GW * SUP_GH);
+
+  let currBounds = rasterizePolysToGrid(slicePolys[n - 1], currGrid);
+
+  for (let k = n - 1; k >= 1; k--) {
+    const prevBounds = rasterizePolysToGrid(slicePolys[k - 1], prevGrid);
+
+    if (k >= 2 && currBounds) {
+      for (let r = currBounds.minR; r <= currBounds.maxR; r++) {
+        const off = r * SUP_GW;
+        for (let c = currBounds.minC; c <= currBounds.maxC; c++) {
+          if (!currGrid[off + c]) continue;
+          if (!hasNeighborOccupied(prevGrid, r, c, 1)) {
+            downMask[off + c] = 1;
+            if (!maskBounds) {
+              maskBounds = { minR: r, maxR: r, minC: c, maxC: c };
+            } else {
+              if (r < maskBounds.minR) maskBounds.minR = r;
+              if (r > maskBounds.maxR) maskBounds.maxR = r;
+              if (c < maskBounds.minC) maskBounds.minC = c;
+              if (c > maskBounds.maxC) maskBounds.maxC = c;
+            }
+          }
+        }
+      }
+    }
+
+    if (maskBounds) {
+      const layerIdx = k - 1;
+      const segs: Array<[Pt2, Pt2]> = [];
+      const horizontal = (layerIdx % 2) === 0;
+      const hasPrev = Boolean(prevBounds);
+      let lineNum = 0;
+
+      if (horizontal) {
+        const rStart = maskBounds.minR + ((4 - (maskBounds.minR % 4)) % 4);
+        for (let r = rStart; r <= maskBounds.maxR; r += 4) {
+          const off = r * SUP_GW;
+          const yMm = (r + 0.5) * SUP_CELL_MM;
+          const runs: Array<[number, number]> = [];
+          let c = maskBounds.minC;
+          while (c <= maskBounds.maxC) {
+            while (c <= maskBounds.maxC && (!downMask[off + c] || (hasPrev && hasNeighborOccupied(prevGrid, r, c, 2)))) c++;
+            const startC = c;
+            while (c <= maskBounds.maxC && downMask[off + c] && !(hasPrev && hasNeighborOccupied(prevGrid, r, c, 2))) c++;
+            if (c - startC >= 2) runs.push([startC, c - 1]);
+          }
+          const rev = (lineNum++ & 1) === 1;
+          if (rev) runs.reverse();
+          for (const [c0, c1] of runs) {
+            const x0 = (c0 + 0.5) * SUP_CELL_MM;
+            const x1 = (c1 + 0.5) * SUP_CELL_MM;
+            segs.push(rev ? [{ x: x1, y: yMm }, { x: x0, y: yMm }] : [{ x: x0, y: yMm }, { x: x1, y: yMm }]);
+          }
+        }
+      } else {
+        const cStart = maskBounds.minC + ((4 - (maskBounds.minC % 4)) % 4);
+        for (let c = cStart; c <= maskBounds.maxC; c += 4) {
+          const xMm = (c + 0.5) * SUP_CELL_MM;
+          const runs: Array<[number, number]> = [];
+          let r = maskBounds.minR;
+          while (r <= maskBounds.maxR) {
+            while (r <= maskBounds.maxR && (!downMask[r * SUP_GW + c] || (hasPrev && hasNeighborOccupied(prevGrid, r, c, 2)))) r++;
+            const startR = r;
+            while (r <= maskBounds.maxR && downMask[r * SUP_GW + c] && !(hasPrev && hasNeighborOccupied(prevGrid, r, c, 2))) r++;
+            if (r - startR >= 2) runs.push([startR, r - 1]);
+          }
+          const rev = (lineNum++ & 1) === 1;
+          if (rev) runs.reverse();
+          for (const [r0, r1] of runs) {
+            const y0 = (r0 + 0.5) * SUP_CELL_MM;
+            const y1 = (r1 + 0.5) * SUP_CELL_MM;
+            segs.push(rev ? [{ x: xMm, y: y1 }, { x: xMm, y: y0 }] : [{ x: xMm, y: y0 }, { x: xMm, y: y1 }]);
+          }
+        }
+      }
+      out[layerIdx] = segs;
+    }
+
+    // Reuse previous layer's rasterized bitmap on the next iteration
+    const tmp = currGrid;
+    currGrid = prevGrid;
+    prevGrid = tmp;
+    currBounds = prevBounds;
+  }
+
+  return out;
 }
 
 function calcTrapezoidTimeSec(distMm: number, speedMmS: number, accelMmS2: number): number {
@@ -273,29 +509,13 @@ export function sliceWithBuiltin(
   // Phase 1: Extract fused slice polygons per layer
   const slicePolys: Paths64[] = zLevels.map((z, k) => sliceTrianglesAtZ(pos, layerBins[k], z));
 
-  // Phase 2: Optional overhang support columns projected downward (1-layer Z gap)
-  const supportMasks: Paths64[] = zLevels.map(() => []);
-  if (settings.supports && zLevels.length > 2) {
-    let downMask: Paths64 = [];
-    for (let k = zLevels.length - 1; k >= 1; k--) {
-      if (slicePolys[k].length > 0 && k >= 2) {
-        const prevSupported = Clipper.InflatePaths(slicePolys[k - 1], Math.round(lineWidth * 0.9 * SCALE), JoinType.Round, EndType.Polygon);
-        const overhang = Clipper.Difference(slicePolys[k], prevSupported, FillRule.NonZero);
-        if (overhang.length > 0) {
-          downMask = Clipper.Union(downMask, overhang, FillRule.NonZero);
-        }
-      }
-      // Trim support mask away from model body at layer k-1 with small XY gap
-      if (downMask.length > 0) {
-        const bodyKeepout = Clipper.InflatePaths(slicePolys[k - 1], Math.round(0.65 * SCALE), JoinType.Round, EndType.Polygon);
-        const trimmed = Clipper.Difference(downMask, bodyKeepout, FillRule.NonZero);
-        supportMasks[k - 1] = trimmed;
-      }
-    }
-  }
+  // Phase 2: Fast 0.5mm 2D bitmap support columns projected downward (1-layer Z gap)
+  const supportSegs: Array<Array<[Pt2, Pt2]>> = settings.supports && zLevels.length > 2
+    ? buildSupportSegments(slicePolys)
+    : zLevels.map(() => []);
 
   // Phase 3: Emit Marlin G-code + Preview segments + Motion-profile time estimate
-  const bodyLines: string[] = [` ;LAYER_COUNT:${zLevels.length}`.trim()];
+  const bodyLines: string[] = [`;LAYER_COUNT:${zLevels.length}`];
   const previewLayers: LayerPreviewLayer[] = [];
 
   let curX = 85;
@@ -313,7 +533,7 @@ export function sliceWithBuiltin(
   const firstLayerSpeed = Math.max(18, Math.min(40, printSpeedBase * 0.4));
   const bottomSolidLayers = 3;
   const topSolidLayers = 4;
-  const previewStride = zLevels.length > 260 ? 2 : 1;
+  const previewStride = Math.max(1, Math.ceil(zLevels.length / 200));
 
   const moveTravel = (tx: number, ty: number, tz?: number) => {
     const x = clampBedX(tx);
@@ -337,7 +557,7 @@ export function sliceWithBuiltin(
     curY = y;
   };
 
-  const emitExtrude = (tx: number, ty: number, speedMmS: number, layerThick: number, previewBucket: number[]) => {
+  const emitExtrude = (tx: number, ty: number, speedMmS: number, layerThick: number, previewBucket: number[] | null) => {
     const x = clampBedX(tx);
     const y = clampBedY(ty);
     const dist = Math.hypot(x - curX, y - curY);
@@ -352,7 +572,9 @@ export function sliceWithBuiltin(
     totalE += extrudeMm;
     bodyLines.push(`G1 F${Math.round(speedMmS * 60)} X${x.toFixed(2)} Y${y.toFixed(2)} E${totalE.toFixed(4)}`);
     totalTimeSec += calcTrapezoidTimeSec(dist, speedMmS, accelPrint) * 1.12;
-    previewBucket.push(Number(curX.toFixed(1)), Number(curY.toFixed(1)), Number(x.toFixed(1)), Number(y.toFixed(1)));
+    if (previewBucket) {
+      previewBucket.push(Number(curX.toFixed(1)), Number(curY.toFixed(1)), Number(x.toFixed(1)), Number(y.toFixed(1)));
+    }
     curX = x;
     curY = y;
   };
@@ -362,7 +584,10 @@ export function sliceWithBuiltin(
     const h = k === 0 ? firstLayerH : layerH;
     const polys = slicePolys[k];
     const layerStartSec = totalTimeSec;
-    const pLayer: LayerPreviewLayer = { z: Number(z.toFixed(2)), walls: [], infill: [], support: [], brim: [] };
+    const recordPreview = k % previewStride === 0 || k === zLevels.length - 1;
+    const pLayer: LayerPreviewLayer | null = recordPreview
+      ? { z: Number(z.toFixed(2)), walls: [], infill: [], support: [], brim: [] }
+      : null;
 
     bodyLines.push(`;LAYER:${k}`);
     if (k === 1) {
@@ -373,37 +598,38 @@ export function sliceWithBuiltin(
     // Layer 0 Brim or Skirt
     if (k === 0 && polys.length > 0) {
       bodyLines.push(';TYPE:SKIRT');
+      const brimBucket = pLayer ? pLayer.brim : null;
       if (settings.brim) {
         for (let b = 6; b >= 1; b--) {
-          const brimPolys = Clipper.InflatePaths(polys, Math.round(b * lineWidth * SCALE), JoinType.Round, EndType.Polygon);
+          const brimPolys = Clipper.InflatePaths(polys, Math.round(b * lineWidth * SCALE), JoinType.Round, EndType.Polygon, 2.0);
           for (const path of brimPolys) {
             if (path.length < 3) continue;
             moveTravel(path[0].x / SCALE, path[0].y / SCALE, z);
-            for (let p = 1; p < path.length; p++) emitExtrude(path[p].x / SCALE, path[p].y / SCALE, firstLayerSpeed, h, pLayer.brim);
-            emitExtrude(path[0].x / SCALE, path[0].y / SCALE, firstLayerSpeed, h, pLayer.brim);
+            for (let p = 1; p < path.length; p++) emitExtrude(path[p].x / SCALE, path[p].y / SCALE, firstLayerSpeed, h, brimBucket);
+            emitExtrude(path[0].x / SCALE, path[0].y / SCALE, firstLayerSpeed, h, brimBucket);
           }
         }
       } else {
         for (let s = 1; s >= 0; s--) {
-          const skirtPolys = Clipper.InflatePaths(polys, Math.round((3.0 + s * lineWidth * 1.1) * SCALE), JoinType.Round, EndType.Polygon);
+          const skirtPolys = Clipper.InflatePaths(polys, Math.round((3.0 + s * lineWidth * 1.1) * SCALE), JoinType.Round, EndType.Polygon, 2.0);
           for (const path of skirtPolys) {
             if (path.length < 3) continue;
             moveTravel(path[0].x / SCALE, path[0].y / SCALE, z);
-            for (let p = 1; p < path.length; p++) emitExtrude(path[p].x / SCALE, path[p].y / SCALE, firstLayerSpeed, h, pLayer.brim);
-            emitExtrude(path[0].x / SCALE, path[0].y / SCALE, firstLayerSpeed, h, pLayer.brim);
+            for (let p = 1; p < path.length; p++) emitExtrude(path[p].x / SCALE, path[p].y / SCALE, firstLayerSpeed, h, brimBucket);
+            emitExtrude(path[0].x / SCALE, path[0].y / SCALE, firstLayerSpeed, h, brimBucket);
           }
         }
       }
     }
 
-    // Optional supports
-    if (supportMasks[k].length > 0) {
+    // Optional supports (generated directly in mm from bitmap grid)
+    if (supportSegs[k].length > 0) {
       bodyLines.push(';TYPE:SUPPORT');
-      const supLines = generateHatchLines(supportMasks[k], lineWidth * 5.2, k % 2 === 0 ? 0 : 90);
+      const supBucket = pLayer ? pLayer.support : null;
       const supSpeed = k === 0 ? firstLayerSpeed : innerWallSpeed;
-      for (const seg of supLines) {
-        moveTravel(seg[0].x / SCALE, seg[0].y / SCALE, z);
-        emitExtrude(seg[1].x / SCALE, seg[1].y / SCALE, supSpeed, h, pLayer.support);
+      for (const seg of supportSegs[k]) {
+        moveTravel(seg[0].x, seg[0].y, z);
+        emitExtrude(seg[1].x, seg[1].y, supSpeed, h, supBucket);
       }
     }
 
@@ -417,14 +643,15 @@ export function sliceWithBuiltin(
       wallRings.push(ring);
     }
 
+    const wallBucket = pLayer ? pLayer.walls : null;
     for (let w = wallRings.length - 1; w >= 0; w--) {
       bodyLines.push(w === 0 ? ';TYPE:WALL-OUTER' : ';TYPE:WALL-INNER');
       const speed = k === 0 ? firstLayerSpeed : w === 0 ? outerWallSpeed : innerWallSpeed;
       for (const path of wallRings[w]) {
         if (path.length < 3) continue;
         moveTravel(path[0].x / SCALE, path[0].y / SCALE, z);
-        for (let p = 1; p < path.length; p++) emitExtrude(path[p].x / SCALE, path[p].y / SCALE, speed, h, pLayer.walls);
-        emitExtrude(path[0].x / SCALE, path[0].y / SCALE, speed, h, pLayer.walls);
+        for (let p = 1; p < path.length; p++) emitExtrude(path[p].x / SCALE, path[p].y / SCALE, speed, h, wallBucket);
+        emitExtrude(path[0].x / SCALE, path[0].y / SCALE, speed, h, wallBucket);
       }
     }
 
@@ -441,26 +668,34 @@ export function sliceWithBuiltin(
           solidRegion = innerBoundary;
           sparseRegion = [];
         } else {
-          // Detect top/bottom exposed skins on stepped geometries (e.g., figurines/nameplates)
+          // Exposed top/bottom skin = inner \ (above ∩ below) using fewer Clipper ops
           const above = slicePolys[Math.min(zLevels.length - 1, k + 2)] ?? [];
           const below = slicePolys[Math.max(0, k - 2)] ?? [];
-          const exposedTop = Clipper.Difference(innerBoundary, above, FillRule.NonZero);
-          const exposedBot = Clipper.Difference(innerBoundary, below, FillRule.NonZero);
-          const combined = Clipper.Union(exposedTop, exposedBot, FillRule.NonZero);
-          if (combined.length > 0) {
-            solidRegion = combined;
-            sparseRegion = Clipper.Difference(innerBoundary, combined, FillRule.NonZero);
+          if (above.length === 0 || below.length === 0) {
+            solidRegion = innerBoundary;
+            sparseRegion = [];
+          } else {
+            const inAbove = Clipper.Intersect(innerBoundary, above, FillRule.NonZero);
+            const core = inAbove.length > 0 ? Clipper.Intersect(inAbove, below, FillRule.NonZero) : [];
+            if (core.length === 0) {
+              solidRegion = innerBoundary;
+              sparseRegion = [];
+            } else {
+              sparseRegion = core;
+              solidRegion = Clipper.Difference(innerBoundary, core, FillRule.NonZero);
+            }
           }
         }
 
+        const infillBucket = pLayer ? pLayer.infill : null;
         if (solidRegion.length > 0) {
           bodyLines.push(';TYPE:SKIN');
           const skinAngle = k % 2 === 0 ? 45 : -45;
           const skinSpeed = k === 0 ? firstLayerSpeed : Math.max(25, printSpeedBase * 0.85);
           const skinLines = generateHatchLines(solidRegion, lineWidth * 0.98, skinAngle);
           for (const seg of skinLines) {
-            moveTravel(seg[0].x / SCALE, seg[0].y / SCALE, z);
-            emitExtrude(seg[1].x / SCALE, seg[1].y / SCALE, skinSpeed, h, pLayer.infill);
+            moveTravel(seg[0].x, seg[0].y, z);
+            emitExtrude(seg[1].x, seg[1].y, skinSpeed, h, infillBucket);
           }
         }
 
@@ -471,8 +706,8 @@ export function sliceWithBuiltin(
           const fillSpeed = Math.max(30, printSpeedBase);
           const fillLines = generateHatchLines(sparseRegion, Math.min(18, spacing), fillAngle);
           for (const seg of fillLines) {
-            moveTravel(seg[0].x / SCALE, seg[0].y / SCALE, z);
-            emitExtrude(seg[1].x / SCALE, seg[1].y / SCALE, fillSpeed, h, pLayer.infill);
+            moveTravel(seg[0].x, seg[0].y, z);
+            emitExtrude(seg[1].x, seg[1].y, fillSpeed, h, infillBucket);
           }
         }
       }
@@ -484,7 +719,7 @@ export function sliceWithBuiltin(
       totalTimeSec += 4.5 - layerDur;
     }
 
-    if (k % previewStride === 0 || k === zLevels.length - 1) {
+    if (pLayer) {
       previewLayers.push(pLayer);
     }
   }

@@ -595,3 +595,61 @@ test('POST /api/ai/gen/:jobId/cancel aborts an in-flight Gemini stream cleanly',
     else if (fs.existsSync(settingsPath)) fs.unlinkSync(settingsPath);
   }
 });
+
+test('built-in slicer slices 25-part Surfer Unicorn quickly with and without supports', () => {
+  const bp = {
+    title: 'Surfer Unicorn',
+    description: '25-part figurine stress test',
+    category: 'figurine' as const,
+    autoBase: true,
+    parts: [
+      { name: 'board', type: 'roundedBox' as const, size: [58, 6, 22] as [number, number, number], radius: 6, position: [0, 3, 0] as [number, number, number] },
+      { name: 'stripe', type: 'box' as const, size: [46, 1.5, 2.5] as [number, number, number], position: [0, 6.2, 0] as [number, number, number] },
+      { name: 'star', type: 'star' as const, outerRadius: 5, innerRadius: 2.2, depth: 2, position: [20, 6.8, 0] as [number, number, number] },
+      { name: 'legFL', type: 'cylinder' as const, radius: 4, height: 18, position: [9, 14, 5] as [number, number, number] },
+      { name: 'legFR', type: 'cylinder' as const, radius: 4, height: 18, position: [9, 14, -5] as [number, number, number] },
+      { name: 'legBL', type: 'cylinder' as const, radius: 4, height: 18, position: [-9, 14, 5] as [number, number, number] },
+      { name: 'legBR', type: 'cylinder' as const, radius: 4, height: 18, position: [-9, 14, -5] as [number, number, number] },
+      { name: 'hoof1', type: 'cylinder' as const, radius: 4.8, height: 3, position: [9, 7, 5] as [number, number, number] },
+      { name: 'hoof2', type: 'cylinder' as const, radius: 4.8, height: 3, position: [9, 7, -5] as [number, number, number] },
+      { name: 'hoof3', type: 'cylinder' as const, radius: 4.8, height: 3, position: [-9, 7, 5] as [number, number, number] },
+      { name: 'hoof4', type: 'cylinder' as const, radius: 4.8, height: 3, position: [-9, 7, -5] as [number, number, number] },
+      { name: 'torso', type: 'sphere' as const, radius: 14, scale: [1.35, 1.0, 0.95] as [number, number, number], position: [0, 27, 0] as [number, number, number] },
+      { name: 'neck', type: 'cylinder' as const, radiusTop: 7, radiusBottom: 9, height: 18, rotation: [0, 0, -15] as [number, number, number], position: [10, 38, 0] as [number, number, number] },
+      { name: 'head', type: 'sphere' as const, radius: 11, position: [14, 49, 0] as [number, number, number] },
+      { name: 'snout', type: 'sphere' as const, radius: 6.5, position: [22, 46, 0] as [number, number, number] },
+      { name: 'horn', type: 'cone' as const, radiusBottom: 3, height: 18, rotation: [0, 0, -20] as [number, number, number], position: [18, 64, 0] as [number, number, number] },
+      { name: 'earL', type: 'cone' as const, radiusBottom: 3, height: 9, position: [10, 60, 5] as [number, number, number] },
+      { name: 'earR', type: 'cone' as const, radiusBottom: 3, height: 9, position: [10, 60, -5] as [number, number, number] },
+      { name: 'glassL', type: 'roundedBox' as const, size: [5, 5, 6] as [number, number, number], radius: 1, position: [21, 51, 4.5] as [number, number, number] },
+      { name: 'glassR', type: 'roundedBox' as const, size: [5, 5, 6] as [number, number, number], radius: 1, position: [21, 51, -4.5] as [number, number, number] },
+      { name: 'mane1', type: 'sphere' as const, radius: 5.5, position: [5, 56, 0] as [number, number, number] },
+      { name: 'mane2', type: 'sphere' as const, radius: 5.5, position: [3, 47, 0] as [number, number, number] },
+      { name: 'mane3', type: 'sphere' as const, radius: 5, position: [1, 39, 0] as [number, number, number] },
+      { name: 'tail1', type: 'sphere' as const, radius: 6, position: [-16, 30, 0] as [number, number, number] },
+      { name: 'tail2', type: 'sphere' as const, radius: 5, position: [-21, 26, 0] as [number, number, number] },
+    ],
+  };
+
+  const geo = compileBlueprintToGeometry(bp);
+  const stl = Buffer.from(geometryToBinaryStl(geo));
+  geo.dispose();
+  const mesh = transformMesh(parseModelBuffer(stl, 'surfer_unicorn.stl'), { centerBed: true });
+
+  const t0 = Date.now();
+  const noSup = sliceWithBuiltin(mesh, createSliceSettings('balanced', 'PLA', { supports: false, brim: true }), { machineType: 'ENTINA TINA2Plus' });
+  const dtNoSup = Date.now() - t0;
+  assert.ok(dtNoSup < 5000, `supports=false took too long: ${dtNoSup}ms`);
+  assert.ok(noSup.layerCount >= 300, `Expected >= 300 layers, got ${noSup.layerCount}`);
+  assert.ok(noSup.preview.layers.length > 0);
+  assert.ok(noSup.gcode.includes(';MachineType:ENTINA TINA2Plus'));
+  assert.ok(noSup.preview.layers[0].brim.length > 0);
+
+  const t1 = Date.now();
+  const withSup = sliceWithBuiltin(mesh, createSliceSettings('balanced', 'PLA', { supports: true, brim: true }), { machineType: 'ENTINA TINA2Plus' });
+  const dtWithSup = Date.now() - t1;
+  assert.ok(dtWithSup < 5000, `supports=true took too long: ${dtWithSup}ms`);
+  assert.ok(withSup.layerCount >= 300);
+  assert.ok(withSup.gcode.includes(';TYPE:SUPPORT'), 'Expected ;TYPE:SUPPORT in G-code');
+  assert.ok(withSup.preview.layers.some((l) => l.support.length > 0), 'Expected support segments in preview');
+});
