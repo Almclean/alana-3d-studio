@@ -11,6 +11,11 @@ import {
 } from '../server/dist/shared/blueprintCompiler.js';
 import { createSliceSettings } from '../server/dist/shared/presets.js';
 import { TINA2_PLUS_SPECS } from '../server/dist/shared/types.js';
+import {
+  clearGeminiModelCache,
+  DEFAULT_GEMINI_MODELS,
+  testGeminiConnection,
+} from '../server/dist/server/src/ai/llmGenerator.js';
 import { composeOfflineBlueprint, composeOfflineDoodle, composeOfflineVoxel } from '../server/dist/server/src/ai/offlineComposer.js';
 import { REPO_ROOT } from '../server/dist/server/src/config/settingsStore.js';
 import { sanitizeTinaFilename } from '../server/dist/server/src/config/tina2PlusProfile.js';
@@ -209,6 +214,16 @@ test('Express API endpoints work end-to-end', async () => {
     assert.equal(ai.mode, 'blueprint');
     assert.ok(ai.blueprint.title.toLowerCase().includes('crown'));
 
+    const geminiTestRes = await fetch(`${base}/api/ai/test-gemini`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ apiKey: '' }),
+    });
+    assert.equal(geminiTestRes.status, 200);
+    const geminiTest = await geminiTestRes.json() as { ok: boolean; message: string };
+    assert.equal(geminiTest.ok, false);
+    assert.ok(geminiTest.message.length > 0);
+
     const cubeBase64 = makeCubeStl(20).toString('base64');
     const slice = await (await fetch(`${base}/api/slice`, {
       method: 'POST',
@@ -236,5 +251,119 @@ test('Express API endpoints work end-to-end', async () => {
     });
   } finally {
     server.close();
+  }
+});
+
+test('Gemini client falls back on 404, sends x-goog-api-key header, omits temperature, and skips thought parts', async () => {
+  const originalFetch = globalThis.fetch;
+  clearGeminiModelCache();
+  const calls: Array<{ url: string; headers: Headers; body: Record<string, unknown> }> = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const headers = new Headers(init?.headers);
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+    calls.push({ url, headers, body });
+
+    if (url.includes('/models/gemini-3.5-flash-lite:generateContent')) {
+      return new Response(JSON.stringify({ error: { message: 'Model not found' } }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/models/gemini-helium:generateContent')) {
+      return new Response(JSON.stringify({
+        candidates: [{
+          content: {
+            parts: [
+              { thought: true, text: 'thinking...' },
+              { text: '{"ok":true}' },
+            ],
+          },
+        }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ error: { message: 'Unexpected URL' } }), { status: 500 });
+  }) as typeof fetch;
+
+  try {
+    const res = await testGeminiConnection('test-key-123', 'auto');
+    assert.equal(res.ok, true);
+    assert.equal(res.model, 'gemini-helium');
+    assert.equal(calls.length, 2);
+    for (const c of calls) {
+      assert.equal(c.headers.get('x-goog-api-key'), 'test-key-123');
+      assert.ok(!c.url.includes('?key='), `API key leaked in URL: ${c.url}`);
+      const genConfig = c.body.generationConfig as Record<string, unknown> | undefined;
+      assert.ok(!genConfig || !('temperature' in genConfig), 'generationConfig should omit temperature');
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearGeminiModelCache();
+  }
+});
+
+test('Gemini client discovers text model from /v1beta/models when preset list returns 404', async () => {
+  const originalFetch = globalThis.fetch;
+  clearGeminiModelCache();
+  const requestedUrls: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    requestedUrls.push(url);
+
+    if (url.includes('/v1beta/models?')) {
+      return new Response(JSON.stringify({
+        models: [
+          { name: 'models/text-embedding-004', supportedGenerationMethods: ['embedContent'] },
+          { name: 'models/gemini-2.5-flash-tts', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/gemini-3.9-flash', supportedGenerationMethods: ['generateContent'] },
+        ],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.includes('/models/gemini-3.9-flash:generateContent')) {
+      assert.ok(!url.includes('/models/models/'), `Double models/ prefix in URL: ${url}`);
+      return new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: '{"ok":true}' }] } }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (DEFAULT_GEMINI_MODELS.some((m) => url.includes(`/models/${m}:generateContent`))) {
+      return new Response(JSON.stringify({ error: { message: 'Not found' } }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ error: { message: `Unexpected ${url}` } }), { status: 500 });
+  }) as typeof fetch;
+
+  try {
+    const res = await testGeminiConnection('test-key-456', 'auto');
+    assert.equal(res.ok, true);
+    assert.equal(res.model, 'gemini-3.9-flash');
+    assert.ok(requestedUrls.some((u) => u.includes('/v1beta/models?')));
+    assert.ok(!requestedUrls.some((u) => u.includes('gemini-2.5-flash-tts')));
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearGeminiModelCache();
+  }
+});
+
+test('Gemini client stops immediately on invalid API key 400 and surfaces Google error message', async () => {
+  const originalFetch = globalThis.fetch;
+  clearGeminiModelCache();
+  let callCount = 0;
+  globalThis.fetch = (async () => {
+    callCount += 1;
+    return new Response(JSON.stringify({
+      error: { message: 'API key not valid. Please pass a valid API key.' },
+    }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+
+  try {
+    const res = await testGeminiConnection('bad-key', 'auto');
+    assert.equal(res.ok, false);
+    assert.equal(callCount, 1);
+    assert.ok(res.message.includes('API key not valid. Please pass a valid API key.'), res.message);
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearGeminiModelCache();
   }
 });

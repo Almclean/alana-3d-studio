@@ -45,8 +45,16 @@ export function AiMakerPanel({ settings, onResult, onRemix, onToast, currentProm
     try {
       const res = await api.aiGenerate(clean, targetStyle, useMesh3d);
       onResult(res);
-      if (res.note) onToast(res.note, 'info');
-      else onToast(`Built "${res.blueprint?.title || res.voxel?.title || res.doodle?.title || clean}"!`, 'success');
+      if (res.note) {
+        onToast(res.note, 'info');
+      } else {
+        const title = res.blueprint?.title || res.voxel?.title || res.doodle?.title || clean;
+        const modelSuffix =
+          (res.engine === 'gemini' || res.engine === 'openai') && res.model
+            ? ` with ${res.engine === 'gemini' ? 'Gemini' : 'OpenAI'} (${res.model})`
+            : '';
+        onToast(`Built "${title}"${modelSuffix}!`, 'success');
+      }
     } catch (e) {
       onToast(e instanceof Error ? e.message : 'Could not generate model', 'error');
     } finally {

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Radar, Upload, Wifi, X } from 'lucide-react';
-import type { AppSettingsPublic, DiscoveredPrinter } from '@shared/types';
+import { Radar, Sparkles, Upload, Wifi, X } from 'lucide-react';
+import type { AppSettingsPublic, DiscoveredPrinter, GeminiTestResult } from '@shared/types';
 import { api } from '../lib/api';
 import { useDialogLightDismiss } from '../lib/dialogUtils';
 
@@ -11,6 +11,16 @@ interface SettingsDialogProps {
   onSaved: (next: AppSettingsPublic) => void;
   onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
+
+const GEMINI_MODEL_OPTIONS = [
+  { value: 'auto', label: 'Auto — Recommended (3.5 Flash Lite / Helium)' },
+  { value: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (Fast & Free Tier)' },
+  { value: 'gemini-helium', label: 'Gemini Helium (General Purpose)' },
+  { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
+  { value: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash' },
+  { value: 'gemini-4-neon', label: 'Gemini 4 Neon (Paid)' },
+  { value: 'gemini-4-carbon', label: 'Gemini 4 Carbon (Paid)' },
+] as const;
 
 export function SettingsDialog({ open, onClose, settings, onSaved, onToast }: SettingsDialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -24,6 +34,7 @@ export function SettingsDialog({ open, onClose, settings, onSaved, onToast }: Se
   const [useSampleOverrides, setUseSampleOverrides] = useState(false);
   const [slicerPreference, setSlicerPreference] = useState<'builtin' | 'external'>('builtin');
   const [geminiKey, setGeminiKey] = useState('');
+  const [geminiModel, setGeminiModel] = useState('auto');
   const [openaiKey, setOpenaiKey] = useState('');
   const [meshyKey, setMeshyKey] = useState('');
   const [tripoKey, setTripoKey] = useState('');
@@ -31,6 +42,8 @@ export function SettingsDialog({ open, onClose, settings, onSaved, onToast }: Se
   const [discovering, setDiscovering] = useState(false);
   const [discovered, setDiscovered] = useState<DiscoveredPrinter[]>([]);
   const [testResult, setTestResult] = useState<{ ok: boolean; tip: string; sdFreeMb: number | null } | null>(null);
+  const [testingGemini, setTestingGemini] = useState(false);
+  const [geminiTestResult, setGeminiTestResult] = useState<GeminiTestResult | null>(null);
   const [saving, setSaving] = useState(false);
 
   useDialogLightDismiss(ref, open);
@@ -46,8 +59,10 @@ export function SettingsDialog({ open, onClose, settings, onSaved, onToast }: Se
         setMachineType(settings.machineType);
         setUseSampleOverrides(settings.useSampleOverrides);
         setSlicerPreference(settings.slicerPreference);
+        setGeminiModel(settings.geminiModel || 'auto');
       }
       setTestResult(null);
+      setGeminiTestResult(null);
       setDiscovered([]);
       dialog.showModal();
     } else if (!open && dialog.open) {
@@ -83,6 +98,19 @@ export function SettingsDialog({ open, onClose, settings, onSaved, onToast }: Se
     }
   };
 
+  const handleTestGemini = async () => {
+    setTestingGemini(true);
+    setGeminiTestResult(null);
+    try {
+      const r = await api.testGemini(geminiKey.trim() || undefined, geminiModel);
+      setGeminiTestResult(r);
+    } catch (e) {
+      setGeminiTestResult({ ok: false, message: e instanceof Error ? e.message : 'Gemini test failed' });
+    } finally {
+      setTestingGemini(false);
+    }
+  };
+
   const handleSampleUpload = async (file: File) => {
     try {
       const r = await api.uploadSampleGcode(file);
@@ -108,6 +136,7 @@ export function SettingsDialog({ open, onClose, settings, onSaved, onToast }: Se
         useSampleOverrides,
         slicerPreference,
         geminiApiKey: geminiKey || undefined,
+        geminiModel,
         openaiApiKey: openaiKey || undefined,
         meshyApiKey: meshyKey || undefined,
         tripoApiKey: tripoKey || undefined,
@@ -289,6 +318,46 @@ export function SettingsDialog({ open, onClose, settings, onSaved, onToast }: Se
               <label htmlFor="key-gemini">Gemini API Key {settings?.aiKeys.gemini ? '✓' : ''}</label>
               <input id="key-gemini" type="password" autoComplete="off" placeholder={settings?.aiKeys.gemini ? 'Saved on server' : 'AIza…'} value={geminiKey} onChange={(e) => setGeminiKey(e.target.value)} />
             </div>
+            <div className="field">
+              <label htmlFor="gemini-model">Gemini Model</label>
+              <select
+                id="gemini-model"
+                value={geminiModel}
+                onChange={(e) => {
+                  setGeminiModel(e.target.value);
+                  setGeminiTestResult(null);
+                }}
+              >
+                {GEMINI_MODEL_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="btn-row" style={{ alignItems: 'center' }}>
+            <button
+              type="button"
+              className="btn btn-teal"
+              disabled={testingGemini || (!geminiKey.trim() && !settings?.aiKeys.gemini)}
+              onClick={handleTestGemini}
+            >
+              <Sparkles size={16} aria-hidden="true" />
+              {testingGemini ? 'Testing Gemini…' : 'Test Gemini Key'}
+            </button>
+          </div>
+
+          {geminiTestResult && (
+            <div
+              role="status"
+              className={`badge ${geminiTestResult.ok ? 'ok' : 'err'}`}
+              style={{ whiteSpace: 'normal', padding: '0.5rem 0.7rem', borderRadius: 12 }}
+            >
+              {geminiTestResult.message}
+            </div>
+          )}
+
+          <div className="btn-grid-2">
             <div className="field">
               <label htmlFor="key-openai">OpenAI API Key {settings?.aiKeys.openai ? '✓' : ''}</label>
               <input id="key-openai" type="password" autoComplete="off" placeholder={settings?.aiKeys.openai ? 'Saved on server' : 'sk-…'} value={openaiKey} onChange={(e) => setOpenaiKey(e.target.value)} />

@@ -43,6 +43,7 @@ export interface AppSettingsInternal {
   slicerPreference: 'builtin' | 'external';
   externalSlicerPath: string;
   geminiApiKey: string;
+  geminiModel: string;
   openaiApiKey: string;
   meshyApiKey: string;
   tripoApiKey: string;
@@ -62,6 +63,7 @@ const DEFAULT_SETTINGS: AppSettingsInternal = {
   slicerPreference: 'builtin',
   externalSlicerPath: '',
   geminiApiKey: '',
+  geminiModel: 'auto',
   openaiApiKey: '',
   meshyApiKey: '',
   tripoApiKey: '',
@@ -149,6 +151,11 @@ export function updateSettings(update: AppSettingsUpdate): AppSettingsInternal {
   if (update.clearGeminiKey) next.geminiApiKey = '';
   else if (typeof update.geminiApiKey === 'string' && update.geminiApiKey.trim()) next.geminiApiKey = update.geminiApiKey.trim();
 
+  if (typeof update.geminiModel === 'string' && update.geminiModel.trim()) {
+    const cleaned = update.geminiModel.trim().replace(/^models\//i, '');
+    next.geminiModel = cleaned || 'auto';
+  }
+
   if (update.clearOpenaiKey) next.openaiApiKey = '';
   else if (typeof update.openaiApiKey === 'string' && update.openaiApiKey.trim()) next.openaiApiKey = update.openaiApiKey.trim();
 
@@ -182,6 +189,7 @@ export function getPublicSettings(): AppSettingsPublic {
       meshy: Boolean(s.meshyApiKey),
       tripo: Boolean(s.tripoApiKey),
     },
+    geminiModel: s.geminiModel || 'auto',
     spoolCostPerKgUsd: s.spoolCostPerKgUsd,
   };
 }

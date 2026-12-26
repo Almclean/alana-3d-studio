@@ -214,6 +214,7 @@ export interface AppSettingsPublic {
     meshy: boolean;
     tripo: boolean;
   };
+  geminiModel: string;
   spoolCostPerKgUsd: number;
 }
 
@@ -229,6 +230,7 @@ export interface AppSettingsUpdate {
   slicerPreference?: 'builtin' | 'external';
   externalSlicerPath?: string;
   geminiApiKey?: string;
+  geminiModel?: string;
   openaiApiKey?: string;
   meshyApiKey?: string;
   tripoApiKey?: string;
@@ -256,11 +258,18 @@ export interface LibraryItem {
 export interface AiGenerateResponse {
   mode: 'blueprint' | 'voxel' | 'doodle' | 'job';
   engine: 'offline' | 'gemini' | 'openai' | 'meshy' | 'tripo';
+  model?: string;
   note?: string;
   blueprint?: Blueprint3D;
   voxel?: VoxelModel;
   doodle?: DoodleModel;
   jobId?: string;
+}
+
+export interface GeminiTestResult {
+  ok: boolean;
+  model?: string;
+  message: string;
 }
 
 export interface AiJobStatus {

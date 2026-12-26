@@ -259,7 +259,8 @@ export function App() {
     setCurrentPrompt(nextPrompt);
     void api.aiGenerate(nextPrompt, 'blueprint').then((r) => {
       void handleAiResult(r);
-      pushToast(`Remixed with ${suffix}!`, 'success');
+      if (r.note) pushToast(r.note, 'info');
+      else pushToast(`Remixed with ${suffix}!`, 'success');
     }).catch((e) => pushToast(e.message, 'error'));
   };
 

@@ -1,7 +1,90 @@
-import type { AiGenerateResponse, Blueprint3D, DoodleModel, VoxelModel } from '../../../shared/types.js';
+import { createHash } from 'node:crypto';
+import type {
+  AiGenerateResponse,
+  Blueprint3D,
+  DoodleModel,
+  GeminiTestResult,
+  VoxelModel,
+} from '../../../shared/types.js';
 import { loadSettings } from '../config/settingsStore.js';
 import { sanitizeBlueprint, sanitizeDoodleModel, sanitizeVoxelModel } from './blueprintSchema.js';
 import { composeOfflineBlueprint, composeOfflineDoodle, composeOfflineVoxel } from './offlineComposer.js';
+
+export const DEFAULT_GEMINI_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-helium',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3.1-flash-lite',
+  'gemini-2.5-flash',
+] as const;
+
+const NON_TEXT_MODEL_PATTERN =
+  /(embedding|aqa|imagen|veo|lyria|tts|audio|live|transcribe|robotics|decision|omni|genie|image|vision|computer-use|deep-research)/i;
+
+const workingModelCache = new Map<string, string>();
+
+export function clearGeminiModelCache(): void {
+  workingModelCache.clear();
+}
+
+function normalizeModelId(id: string): string {
+  return id.trim().replace(/^models\//i, '');
+}
+
+function getCacheKey(apiKey: string, preferred: string): string {
+  const keyHash = createHash('sha256').update(apiKey).digest('hex').slice(0, 16);
+  return `${keyHash}:${preferred}`;
+}
+
+async function parseApiError(res: Response, provider: string): Promise<string> {
+  const raw = await res.text().catch(() => '');
+  let detail = '';
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as { error?: { message?: unknown } | string };
+      if (parsed && typeof parsed.error === 'object' && typeof parsed.error?.message === 'string') {
+        detail = parsed.error.message;
+      } else if (typeof parsed?.error === 'string') {
+        detail = parsed.error;
+      } else {
+        detail = raw;
+      }
+    } catch {
+      detail = raw;
+    }
+  }
+  const compact = detail.replace(/\s+/g, ' ').trim().slice(0, 200);
+  return compact ? `${provider} HTTP ${res.status}: ${compact}` : `${provider} HTTP ${res.status}`;
+}
+
+interface GeminiResponsePart {
+  text?: string;
+  thought?: boolean;
+}
+
+interface GeminiGenerateJson {
+  candidates?: Array<{
+    content?: {
+      parts?: GeminiResponsePart[];
+    };
+  }>;
+}
+
+function extractGeminiText(json: GeminiGenerateJson): string {
+  const parts = json.candidates?.[0]?.content?.parts ?? [];
+  const answerParts = parts.filter((p) => !p.thought && typeof p.text === 'string');
+  const chosen = answerParts.length > 0 ? answerParts : parts.filter((p) => typeof p.text === 'string');
+  return chosen.map((p) => p.text ?? '').join('\n').trim();
+}
+
+function isGenerationConfigError(status: number, message: string): boolean {
+  return (
+    status === 400 &&
+    !/api[\s_-]*key/i.test(message) &&
+    /(responseMimeType|response_mime_type|generationConfig|json\s*mode)/i.test(message)
+  );
+}
 
 const BLUEPRINT_SYSTEM_PROMPT = `You are a 3D toy designer for an 8-12 year old girl using an Entina Tina 2 Plus v3 FDM 3D printer (build volume 100x110x100mm, Y-up preview space where Y=0 is the heated bed).
 Return ONLY valid JSON matching this schema (no markdown fences):
@@ -43,24 +126,205 @@ function extractJson(text: string): unknown {
   throw new Error('Model did not return valid JSON.');
 }
 
-async function callGemini(apiKey: string, systemPrompt: string, userPrompt: string): Promise<string> {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
+type SingleGeminiResult =
+  | { ok: true; text: string; model: string }
+  | { ok: false; status: number; message: string };
+
+async function callGeminiSingleModel(
+  apiKey: string,
+  modelId: string,
+  systemPrompt: string,
+  userPrompt: string,
+  timeoutMs: number,
+): Promise<SingleGeminiResult> {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
+  const send = async (includeGenerationConfig: boolean) => {
+    const body: Record<string, unknown> = {
       systemInstruction: { parts: [{ text: systemPrompt }] },
       contents: [{ parts: [{ text: userPrompt }] }],
-      generationConfig: { responseMimeType: 'application/json', temperature: 0.7 },
-    }),
-    signal: AbortSignal.timeout(25000),
-  });
-  if (!res.ok) throw new Error(`Gemini HTTP ${res.status}`);
-  const json = await res.json() as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
-  return json.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    };
+    if (includeGenerationConfig) {
+      body.generationConfig = { responseMimeType: 'application/json' };
+    }
+    return fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  };
+
+  let res = await send(true);
+  if (!res.ok) {
+    let msg = await parseApiError(res, 'Gemini');
+    if (isGenerationConfigError(res.status, msg)) {
+      res = await send(false);
+      if (!res.ok) {
+        msg = await parseApiError(res, 'Gemini');
+        return { ok: false, status: res.status, message: msg };
+      }
+    } else {
+      return { ok: false, status: res.status, message: msg };
+    }
+  }
+
+  const json = await res.json() as GeminiGenerateJson;
+  return { ok: true, text: extractGeminiText(json), model: modelId };
 }
 
-async function callOpenAI(apiKey: string, systemPrompt: string, userPrompt: string): Promise<string> {
+function modelFamilyRank(id: string): number {
+  if (id.includes('flash-lite')) return 0;
+  if (id.includes('helium')) return 1;
+  if (id.includes('flash')) return 2;
+  return 3;
+}
+
+function parseVersionTuple(id: string): [number, number] {
+  const m = id.match(/^gemini-(\d+)(?:\.(\d+))?/i);
+  if (!m) return [0, 0];
+  return [Number(m[1]) || 0, Number(m[2]) || 0];
+}
+
+interface GeminiModelsListJson {
+  models?: Array<{
+    name?: string;
+    supportedGenerationMethods?: string[];
+  }>;
+}
+
+async function discoverGeminiModels(apiKey: string, excludeSet: Set<string>): Promise<string[]> {
+  try {
+    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=100', {
+      method: 'GET',
+      headers: { 'x-goog-api-key': apiKey },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) return [];
+    const data = await res.json() as GeminiModelsListJson;
+    const candidates = (data.models ?? [])
+      .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+      .map((m) => normalizeModelId(m.name || ''))
+      .filter((id) => id.startsWith('gemini-') && !excludeSet.has(id) && !NON_TEXT_MODEL_PATTERN.test(id));
+
+    const unique = Array.from(new Set(candidates));
+    unique.sort((a, b) => {
+      const famDiff = modelFamilyRank(a) - modelFamilyRank(b);
+      if (famDiff !== 0) return famDiff;
+      const aUnstable = /-(exp|preview)/i.test(a) ? 1 : 0;
+      const bUnstable = /-(exp|preview)/i.test(b) ? 1 : 0;
+      if (aUnstable !== bUnstable) return aUnstable - bUnstable;
+      const [aMaj, aMin] = parseVersionTuple(a);
+      const [bMaj, bMin] = parseVersionTuple(b);
+      if (bMaj !== aMaj) return bMaj - aMaj;
+      if (bMin !== aMin) return bMin - aMin;
+      return a.localeCompare(b);
+    });
+    return unique.slice(0, 3);
+  } catch {
+    return [];
+  }
+}
+
+export interface CallGeminiOptions {
+  preferredModel?: string;
+  allowFallbackOnExplicit?: boolean;
+  timeoutMs?: number;
+}
+
+async function callGemini(
+  apiKey: string,
+  systemPrompt: string,
+  userPrompt: string,
+  options?: CallGeminiOptions,
+): Promise<{ text: string; model: string }> {
+  const cleanKey = apiKey.trim();
+  const preferred = normalizeModelId(options?.preferredModel || 'auto') || 'auto';
+  const allowFallback = preferred === 'auto' || options?.allowFallbackOnExplicit !== false;
+  const timeoutMs = options?.timeoutMs ?? 25000;
+  const cacheKey = getCacheKey(cleanKey, preferred);
+  const cached = workingModelCache.get(cacheKey);
+
+  const initialList: string[] = [];
+  if (preferred === 'auto') {
+    if (cached) initialList.push(cached);
+    initialList.push(...DEFAULT_GEMINI_MODELS);
+  } else if (!allowFallback) {
+    initialList.push(preferred);
+  } else {
+    initialList.push(preferred);
+    if (cached) initialList.push(cached);
+    initialList.push(...DEFAULT_GEMINI_MODELS);
+  }
+
+  const candidates = Array.from(new Set(initialList));
+  const tried = new Set<string>();
+  let lastError = '';
+  let sawRetryable = false;
+
+  const tryList = async (models: string[]): Promise<{ text: string; model: string } | null> => {
+    for (const modelId of models) {
+      if (tried.has(modelId)) continue;
+      tried.add(modelId);
+      const result = await callGeminiSingleModel(cleanKey, modelId, systemPrompt, userPrompt, timeoutMs);
+      if (result.ok) {
+        workingModelCache.set(cacheKey, modelId);
+        return { text: result.text, model: modelId };
+      }
+      if (result.status === 401 || result.status === 403 || result.status === 400) {
+        throw new Error(result.message);
+      }
+      if (result.status === 404 || result.status === 429 || result.status === 503) {
+        if (workingModelCache.get(cacheKey) === modelId) {
+          workingModelCache.delete(cacheKey);
+        }
+        sawRetryable = true;
+        lastError = result.message;
+        continue;
+      }
+      throw new Error(result.message);
+    }
+    return null;
+  };
+
+  const firstHit = await tryList(candidates);
+  if (firstHit) return firstHit;
+
+  if (sawRetryable && allowFallback) {
+    const discovered = await discoverGeminiModels(cleanKey, tried);
+    const secondHit = await tryList(discovered);
+    if (secondHit) return secondHit;
+  }
+
+  throw new Error(lastError || 'No compatible Gemini model was available for this API key.');
+}
+
+export async function testGeminiConnection(apiKey: string, preferredModel = 'auto'): Promise<GeminiTestResult> {
+  const cleanKey = (apiKey || '').trim();
+  if (!cleanKey) {
+    return { ok: false, message: 'Enter a Gemini API key first (or save one).' };
+  }
+  const preferred = normalizeModelId(preferredModel || 'auto') || 'auto';
+  try {
+    const { model } = await callGemini(cleanKey, 'Return only valid JSON: {"ok":true}', 'Ping', {
+      preferredModel: preferred,
+      allowFallbackOnExplicit: preferred === 'auto',
+      timeoutMs: 12000,
+    });
+    return { ok: true, model, message: `Connected! Using ${model}` };
+  } catch (e) {
+    let message = e instanceof Error ? e.message : 'Could not connect to Gemini.';
+    if (preferred !== 'auto' && /HTTP 404\b/.test(message)) {
+      message = `${message} Try switching Gemini Model to Auto.`;
+    }
+    return { ok: false, message };
+  }
+}
+
+async function callOpenAI(apiKey: string, systemPrompt: string, userPrompt: string): Promise<{ text: string; model: string }> {
+  const model = 'gpt-4o-mini';
   const res = await fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
     headers: {
@@ -68,7 +332,7 @@ async function callOpenAI(apiKey: string, systemPrompt: string, userPrompt: stri
       Authorization: `Bearer ${apiKey}`,
     },
     body: JSON.stringify({
-      model: 'gpt-4o-mini',
+      model,
       response_format: { type: 'json_object' },
       messages: [
         { role: 'system', content: systemPrompt },
@@ -78,9 +342,9 @@ async function callOpenAI(apiKey: string, systemPrompt: string, userPrompt: stri
     }),
     signal: AbortSignal.timeout(25000),
   });
-  if (!res.ok) throw new Error(`OpenAI HTTP ${res.status}`);
+  if (!res.ok) throw new Error(await parseApiError(res, 'OpenAI'));
   const json = await res.json() as { choices?: Array<{ message?: { content?: string } }> };
-  return json.choices?.[0]?.message?.content || '';
+  return { text: json.choices?.[0]?.message?.content || '', model };
 }
 
 export async function generateWithAi(prompt: string, style: 'blueprint' | 'voxel' | 'doodle'): Promise<AiGenerateResponse> {
@@ -88,19 +352,19 @@ export async function generateWithAi(prompt: string, style: 'blueprint' | 'voxel
   const sysPrompt = style === 'voxel' ? VOXEL_SYSTEM_PROMPT : style === 'doodle' ? DOODLE_SYSTEM_PROMPT : BLUEPRINT_SYSTEM_PROMPT;
 
   const tryProvider = async (engine: 'gemini' | 'openai', key: string): Promise<AiGenerateResponse | null> => {
-    const rawText = engine === 'gemini'
-      ? await callGemini(key, sysPrompt, prompt)
+    const { text: rawText, model } = engine === 'gemini'
+      ? await callGemini(key, sysPrompt, prompt, { preferredModel: settings.geminiModel })
       : await callOpenAI(key, sysPrompt, prompt);
     const parsed = extractJson(rawText);
     if (style === 'voxel') {
       const vox = sanitizeVoxelModel(parsed);
-      if (vox) return { mode: 'voxel', engine, voxel: vox };
+      if (vox) return { mode: 'voxel', engine, model, voxel: vox };
     } else if (style === 'doodle') {
       const doo = sanitizeDoodleModel(parsed);
-      if (doo) return { mode: 'doodle', engine, doodle: doo };
+      if (doo) return { mode: 'doodle', engine, model, doodle: doo };
     } else {
       const bp = sanitizeBlueprint(parsed);
-      if (bp) return { mode: 'blueprint', engine, blueprint: bp };
+      if (bp) return { mode: 'blueprint', engine, model, blueprint: bp };
     }
     return null;
   };

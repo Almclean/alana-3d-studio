@@ -5,6 +5,7 @@ import type {
   AppSettingsUpdate,
   Blueprint3D,
   DiscoveredPrinter,
+  GeminiTestResult,
   LibraryItem,
   PrinterStatus,
   SliceResult,
@@ -50,6 +51,12 @@ export const api = {
       body: JSON.stringify({ prompt, style, useMesh3d }),
     }),
   aiJobStatus: (jobId: string) => jsonFetch<AiJobStatus>(`/api/ai/job/${jobId}`),
+  testGemini: (apiKey?: string, model?: string) =>
+    jsonFetch<GeminiTestResult>('/api/ai/test-gemini', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ apiKey, model }),
+    }),
 
   sliceStl: (stlBytes: Uint8Array, filename: string, settings: SliceSettings) => {
     const fd = new FormData();
