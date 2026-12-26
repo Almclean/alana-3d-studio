@@ -13,9 +13,9 @@ interface SettingsDialogProps {
 }
 
 const GEMINI_MODEL_OPTIONS = [
-  { value: 'auto', label: 'Auto — Recommended (3.5 Flash Lite / Helium)' },
+  { value: 'gemini-helium', label: 'Gemini Helium (Recommended)' },
+  { value: 'auto', label: 'Auto — Helium with Fallback' },
   { value: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (Fast & Free Tier)' },
-  { value: 'gemini-helium', label: 'Gemini Helium (General Purpose)' },
   { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash' },
   { value: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash' },
   { value: 'gemini-4-neon', label: 'Gemini 4 Neon (Paid)' },
@@ -34,7 +34,7 @@ export function SettingsDialog({ open, onClose, settings, onSaved, onToast }: Se
   const [useSampleOverrides, setUseSampleOverrides] = useState(false);
   const [slicerPreference, setSlicerPreference] = useState<'builtin' | 'external'>('builtin');
   const [geminiKey, setGeminiKey] = useState('');
-  const [geminiModel, setGeminiModel] = useState('auto');
+  const [geminiModel, setGeminiModel] = useState('gemini-helium');
   const [openaiKey, setOpenaiKey] = useState('');
   const [meshyKey, setMeshyKey] = useState('');
   const [tripoKey, setTripoKey] = useState('');
@@ -59,7 +59,7 @@ export function SettingsDialog({ open, onClose, settings, onSaved, onToast }: Se
         setMachineType(settings.machineType);
         setUseSampleOverrides(settings.useSampleOverrides);
         setSlicerPreference(settings.slicerPreference);
-        setGeminiModel(settings.geminiModel || 'auto');
+        setGeminiModel(settings.geminiModel || 'gemini-helium');
       }
       setTestResult(null);
       setGeminiTestResult(null);

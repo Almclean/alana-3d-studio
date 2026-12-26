@@ -63,7 +63,7 @@ const DEFAULT_SETTINGS: AppSettingsInternal = {
   slicerPreference: 'builtin',
   externalSlicerPath: '',
   geminiApiKey: '',
-  geminiModel: 'auto',
+  geminiModel: 'gemini-helium',
   openaiApiKey: '',
   meshyApiKey: '',
   tripoApiKey: '',
@@ -189,7 +189,7 @@ export function getPublicSettings(): AppSettingsPublic {
       meshy: Boolean(s.meshyApiKey),
       tripo: Boolean(s.tripoApiKey),
     },
-    geminiModel: s.geminiModel || 'auto',
+    geminiModel: s.geminiModel || 'gemini-helium',
     spoolCostPerKgUsd: s.spoolCostPerKgUsd,
   };
 }

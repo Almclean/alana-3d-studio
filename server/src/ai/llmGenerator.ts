@@ -11,8 +11,8 @@ import { sanitizeBlueprint, sanitizeDoodleModel, sanitizeVoxelModel } from './bl
 import { composeOfflineBlueprint, composeOfflineDoodle, composeOfflineVoxel } from './offlineComposer.js';
 
 export const DEFAULT_GEMINI_MODELS = [
-  'gemini-3.5-flash-lite',
   'gemini-helium',
+  'gemini-3.5-flash-lite',
   'gemini-3.8-flash',
   'gemini-3.6-flash',
   'gemini-3.1-flash-lite',
@@ -176,8 +176,8 @@ async function callGeminiSingleModel(
 }
 
 function modelFamilyRank(id: string): number {
-  if (id.includes('flash-lite')) return 0;
-  if (id.includes('helium')) return 1;
+  if (id.includes('helium')) return 0;
+  if (id.includes('flash-lite')) return 1;
   if (id.includes('flash')) return 2;
   return 3;
 }
@@ -301,12 +301,12 @@ async function callGemini(
   throw new Error(lastError || 'No compatible Gemini model was available for this API key.');
 }
 
-export async function testGeminiConnection(apiKey: string, preferredModel = 'auto'): Promise<GeminiTestResult> {
+export async function testGeminiConnection(apiKey: string, preferredModel = 'gemini-helium'): Promise<GeminiTestResult> {
   const cleanKey = (apiKey || '').trim();
   if (!cleanKey) {
     return { ok: false, message: 'Enter a Gemini API key first (or save one).' };
   }
-  const preferred = normalizeModelId(preferredModel || 'auto') || 'auto';
+  const preferred = normalizeModelId(preferredModel || 'gemini-helium') || 'gemini-helium';
   try {
     const { model } = await callGemini(cleanKey, 'Return only valid JSON: {"ok":true}', 'Ping', {
       preferredModel: preferred,

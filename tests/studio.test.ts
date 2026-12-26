@@ -255,6 +255,7 @@ test('Express API endpoints work end-to-end', async () => {
 });
 
 test('Gemini client falls back on 404, sends x-goog-api-key header, omits temperature, and skips thought parts', async () => {
+  assert.equal(DEFAULT_GEMINI_MODELS[0], 'gemini-helium');
   const originalFetch = globalThis.fetch;
   clearGeminiModelCache();
   const calls: Array<{ url: string; headers: Headers; body: Record<string, unknown> }> = [];
@@ -264,13 +265,13 @@ test('Gemini client falls back on 404, sends x-goog-api-key header, omits temper
     const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
     calls.push({ url, headers, body });
 
-    if (url.includes('/models/gemini-3.5-flash-lite:generateContent')) {
+    if (url.includes('/models/gemini-helium:generateContent')) {
       return new Response(JSON.stringify({ error: { message: 'Model not found' } }), {
         status: 404,
         headers: { 'Content-Type': 'application/json' },
       });
     }
-    if (url.includes('/models/gemini-helium:generateContent')) {
+    if (url.includes('/models/gemini-3.5-flash-lite:generateContent')) {
       return new Response(JSON.stringify({
         candidates: [{
           content: {
@@ -288,7 +289,7 @@ test('Gemini client falls back on 404, sends x-goog-api-key header, omits temper
   try {
     const res = await testGeminiConnection('test-key-123', 'auto');
     assert.equal(res.ok, true);
-    assert.equal(res.model, 'gemini-helium');
+    assert.equal(res.model, 'gemini-3.5-flash-lite');
     assert.equal(calls.length, 2);
     for (const c of calls) {
       assert.equal(c.headers.get('x-goog-api-key'), 'test-key-123');

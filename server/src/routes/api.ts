@@ -161,7 +161,7 @@ export function createApiRouter(getPort: () => number): Router {
     const apiKey = typedKey || s.geminiApiKey;
     const model = typeof req.body?.model === 'string' && req.body.model.trim()
       ? req.body.model.trim()
-      : (s.geminiModel || 'auto');
+      : (s.geminiModel || 'gemini-helium');
     res.json(await testGeminiConnection(apiKey, model));
   });
 
