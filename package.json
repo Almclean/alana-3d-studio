@@ -1,0 +1,15 @@
+{
+  "name": "alana-3d-studio",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Kid-friendly 3D model creator, AI generator, FDM slicer, and Wi-Fi print studio for the Entina Tina 2 Plus v3",
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev",
+    "build": "npm --prefix client run build && npm --prefix server run build",
+    "start": "npm --prefix server run start",
+    "test": "npm --prefix server run build && node --import ./server/node_modules/tsx/dist/loader.mjs --test tests/studio.test.ts"
+  }
+}

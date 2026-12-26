@@ -1,0 +1,375 @@
+import { Router } from 'express';
+import multer from 'multer';
+import QRCode from 'qrcode';
+import type { AppSettingsUpdate, SliceSettings } from '../../../shared/types.js';
+import { createSliceSettings } from '../../../shared/presets.js';
+import { generateWithAi } from '../ai/llmGenerator.js';
+import { hasMesh3dProvider, pollMesh3dJob, startMesh3dJob } from '../ai/mesh3dApi.js';
+import { sanitizeBlueprint } from '../ai/blueprintSchema.js';
+import { getPublicSettings, loadSettings, saveSettings, updateSettings } from '../config/settingsStore.js';
+import {
+  compileAndSaveBlueprint,
+  deleteLibraryModel,
+  duplicateLibraryModel,
+  getLibraryStl,
+  listLibraryModels,
+  saveLibraryModel,
+} from '../library/libraryStore.js';
+import {
+  discoverPrinters,
+  getLanUrls,
+  getWifiPrinterStatus,
+  sendWifiJobCommand,
+  sendWifiPrintheadHome,
+  sendWifiTemps,
+  testWifiConnection,
+  uploadGcodeToWifiPrinter,
+} from '../printer/tinaWifiClient.js';
+import { commandVirtualPrinter, getVirtualPrinterStatus, startVirtualPrint } from '../printer/virtualPrinter.js';
+import { inspectSampleGcode } from '../slicer/gcodeAnalyzer.js';
+import { getJobGcode, sliceModelBuffer } from '../slicer/slicerService.js';
+import { computeMeshStats, meshToBinaryStl, parseModelBuffer, transformMesh } from '../slicer/stlParser.js';
+
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 40 * 1024 * 1024 } });
+
+export function createApiRouter(getPort: () => number): Router {
+  const router = Router();
+
+  router.get('/health', (_req, res) => {
+    res.json({ ok: true, name: "Alana's 3D Studio" });
+  });
+
+  // --- Network / iPad QR ---
+  router.get('/network/info', async (_req, res) => {
+    try {
+      const port = getPort();
+      const urls = getLanUrls(port);
+      const primaryUrl = urls[0];
+      const qrDataUrl = await QRCode.toDataURL(primaryUrl, {
+        width: 240,
+        margin: 2,
+        color: { dark: '#1F2430', light: '#FFFFFF' },
+      });
+      res.json({ urls, primaryUrl, qrDataUrl });
+    } catch (e) {
+      res.status(500).json({ error: e instanceof Error ? e.message : 'Failed to build QR code' });
+    }
+  });
+
+  // --- Settings ---
+  router.get('/settings', (_req, res) => {
+    res.json(getPublicSettings());
+  });
+
+  router.put('/settings', (req, res) => {
+    const body = (req.body || {}) as AppSettingsUpdate;
+    updateSettings(body);
+    res.json(getPublicSettings());
+  });
+
+  // Match exact Tina 2 Plus v3 firmware MachineType & start/end scripts from TF card sample .gcode
+  router.post('/settings/sample-gcode', upload.single('file'), (req, res) => {
+    try {
+      const text = req.file
+        ? req.file.buffer.toString('utf8')
+        : typeof req.body?.gcode === 'string'
+          ? req.body.gcode
+          : '';
+      if (!text.trim()) {
+        res.status(400).json({ error: 'Please upload a .gcode file from your Tina 2 Plus TF card.' });
+        return;
+      }
+      const inspection = inspectSampleGcode(text);
+      const patch: Record<string, unknown> = {
+        sampleFilename: req.file?.originalname || 'sample.gcode',
+        useSampleOverrides: true,
+      };
+      if (inspection.machineType) patch.machineType = inspection.machineType;
+      if (inspection.startGcode) patch.customStartGcode = inspection.startGcode;
+      if (inspection.endGcode) patch.customEndGcode = inspection.endGcode;
+      saveSettings(patch);
+      res.json({ ok: true, inspection, settings: getPublicSettings() });
+    } catch (e) {
+      res.status(500).json({ error: e instanceof Error ? e.message : 'Failed to parse sample G-code' });
+    }
+  });
+
+  // --- AI Generation ---
+  router.post('/ai/generate', async (req, res) => {
+    try {
+      const prompt = String(req.body?.prompt || '').trim();
+      const style = req.body?.style === 'voxel' || req.body?.style === 'doodle' ? req.body.style : 'blueprint';
+      const useMesh3d = Boolean(req.body?.useMesh3d);
+      if (!prompt) {
+        res.status(400).json({ error: 'Type an idea first — like "cute cat wearing a crown"!' });
+        return;
+      }
+
+      if (style === 'blueprint' && useMesh3d) {
+        const provider = hasMesh3dProvider();
+        if (provider) {
+          try {
+            const job = await startMesh3dJob(prompt, provider);
+            res.json({ mode: 'job', engine: provider, jobId: job.jobId });
+            return;
+          } catch (e) {
+            const fallback = await generateWithAi(prompt, 'blueprint');
+            res.json({ ...fallback, note: `3D Mesh API unavailable (${e instanceof Error ? e.message : 'error'}) — built instant printable model instead.` });
+            return;
+          }
+        }
+      }
+
+      const out = await generateWithAi(prompt, style);
+      res.json(out);
+    } catch (e) {
+      res.status(500).json({ error: e instanceof Error ? e.message : 'AI generation failed' });
+    }
+  });
+
+  router.post('/ai/voxel', async (req, res) => {
+    try {
+      const prompt = String(req.body?.prompt || '').trim();
+      if (!prompt) { res.status(400).json({ error: 'Describe a voxel sculpture first.' }); return; }
+      const out = await generateWithAi(prompt, 'voxel');
+      res.json(out);
+    } catch (e) {
+      res.status(500).json({ error: e instanceof Error ? e.message : 'Voxel generation failed' });
+    }
+  });
+
+  router.post('/ai/doodle', async (req, res) => {
+    try {
+      const prompt = String(req.body?.prompt || '').trim();
+      if (!prompt) { res.status(400).json({ error: 'Describe a doodle to draw first.' }); return; }
+      const out = await generateWithAi(prompt, 'doodle');
+      res.json(out);
+    } catch (e) {
+      res.status(500).json({ error: e instanceof Error ? e.message : 'Doodle generation failed' });
+    }
+  });
+
+  router.get('/ai/job/:jobId', async (req, res) => {
+    const status = await pollMesh3dJob(req.params.jobId);
+    if (!status) { res.status(404).json({ error: 'AI job not found' }); return; }
+    res.json(status);
+  });
+
+  // --- Model Inspect & Auto-Fit Upload Helper ---
+  router.post('/model/inspect', upload.single('file'), (req, res) => {
+    try {
+      if (!req.file) { res.status(400).json({ error: 'No model file uploaded' }); return; }
+      const raw = parseModelBuffer(req.file.buffer, req.file.originalname);
+      const fitted = transformMesh(raw, { autoFitIfOversized: true, centerBed: true });
+      const stats = computeMeshStats(fitted);
+      res.json({ stats, originalName: req.file.originalname });
+    } catch (e) {
+      res.status(400).json({ error: e instanceof Error ? e.message : 'Could not read 3D file' });
+    }
+  });
+
+  // --- Slicing ---
+  router.post('/slice', upload.single('file'), async (req, res) => {
+    try {
+      let modelBuffer: Buffer;
+      let originalName = 'alana_model.stl';
+
+      if (req.file) {
+        modelBuffer = req.file.buffer;
+        originalName = req.file.originalname || originalName;
+      } else if (typeof req.body?.libraryId === 'string') {
+        const found = getLibraryStl(req.body.libraryId);
+        if (!found) { res.status(404).json({ error: 'Library model not found' }); return; }
+        modelBuffer = found.buffer;
+        originalName = `${found.item.title}.stl`;
+      } else if (typeof req.body?.stlBase64 === 'string') {
+        modelBuffer = Buffer.from(req.body.stlBase64, 'base64');
+        originalName = String(req.body.filename || originalName);
+      } else {
+        res.status(400).json({ error: 'No 3D model provided to slice.' });
+        return;
+      }
+
+      let rawSettings: Partial<SliceSettings> = {};
+      if (typeof req.body?.settings === 'string') {
+        rawSettings = JSON.parse(req.body.settings);
+      } else if (req.body?.settings && typeof req.body.settings === 'object') {
+        rawSettings = req.body.settings;
+      }
+      const settings = createSliceSettings(rawSettings.preset || 'balanced', rawSettings.material || 'PLA', rawSettings);
+      const result = await sliceModelBuffer(modelBuffer, originalName, settings);
+      res.json(result);
+    } catch (e) {
+      res.status(500).json({ error: e instanceof Error ? e.message : 'Slicing failed' });
+    }
+  });
+
+  router.get('/slice/:jobId/gcode', (req, res) => {
+    const found = getJobGcode(req.params.jobId);
+    if (!found) { res.status(404).json({ error: 'Sliced job not found (it may have expired).' }); return; }
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${found.meta.filename}"`);
+    res.send(found.gcode);
+  });
+
+  // --- Library ---
+  router.get('/library', (_req, res) => {
+    res.json(listLibraryModels());
+  });
+
+  router.get('/library/:id/stl', (req, res) => {
+    const found = getLibraryStl(req.params.id);
+    if (!found) { res.status(404).json({ error: 'Model not found' }); return; }
+    res.setHeader('Content-Type', 'model/stl');
+    res.setHeader('Content-Disposition', `inline; filename="${found.item.title.replace(/[^a-z0-9_-]/gi, '_')}.stl"`);
+    res.send(found.buffer);
+  });
+
+  router.post('/library', upload.single('file'), (req, res) => {
+    try {
+      if (req.file) {
+        const parsed = parseModelBuffer(req.file.buffer, req.file.originalname);
+        const fitted = transformMesh(parsed, { autoFitIfOversized: true, centerBed: true });
+        const stl = meshToBinaryStl(fitted);
+        const item = saveLibraryModel({
+          title: String(req.body?.title || req.file.originalname.replace(/\.(stl|obj)$/i, '')),
+          description: String(req.body?.description || 'Imported 3D model'),
+          category: String(req.body?.category || 'toy'),
+          color: String(req.body?.color || '#0EA5A4'),
+          source: req.body?.source === 'ai' || req.body?.source === 'creator' || req.body?.source === 'voxel' || req.body?.source === 'doodle'
+            ? req.body.source
+            : 'upload',
+          stlBuffer: stl,
+          estimatedMinutes: req.body?.estimatedMinutes ? Number(req.body.estimatedMinutes) : undefined,
+        });
+        res.status(201).json(item);
+        return;
+      }
+
+      if (req.body?.blueprint) {
+        const bp = sanitizeBlueprint(req.body.blueprint);
+        if (!bp) { res.status(400).json({ error: 'Invalid blueprint data' }); return; }
+        const item = compileAndSaveBlueprint(
+          bp,
+          req.body.source === 'ai' || req.body.source === 'voxel' || req.body.source === 'doodle' ? req.body.source : 'creator',
+          typeof req.body.color === 'string' ? req.body.color : undefined,
+        );
+        res.status(201).json(item);
+        return;
+      }
+
+      res.status(400).json({ error: 'Provide an STL/OBJ file or blueprint JSON.' });
+    } catch (e) {
+      res.status(400).json({ error: e instanceof Error ? e.message : 'Failed to save model' });
+    }
+  });
+
+  router.post('/library/:id/duplicate', (req, res) => {
+    const dup = duplicateLibraryModel(req.params.id);
+    if (!dup) { res.status(404).json({ error: 'Model not found' }); return; }
+    res.status(201).json(dup);
+  });
+
+  router.delete('/library/:id', (req, res) => {
+    const ok = deleteLibraryModel(req.params.id);
+    if (!ok) { res.status(404).json({ error: 'Model not found' }); return; }
+    res.json({ ok: true });
+  });
+
+  // --- Printer Bridge ---
+  router.get('/printer/status', async (_req, res) => {
+    const s = loadSettings();
+    if (s.printerMode === 'virtual') {
+      res.json(getVirtualPrinterStatus());
+      return;
+    }
+    res.json(await getWifiPrinterStatus(s.printerHost, s.printerPort, s.printerApiKey));
+  });
+
+  router.get('/printer/discover', async (_req, res) => {
+    try {
+      const printers = await discoverPrinters();
+      res.json({ printers });
+    } catch (e) {
+      res.status(500).json({ error: e instanceof Error ? e.message : 'Discovery failed', printers: [] });
+    }
+  });
+
+  router.post('/printer/test', async (req, res) => {
+    const s = loadSettings();
+    const host = String(req.body?.host ?? s.printerHost ?? '').trim();
+    const port = Number(req.body?.port ?? s.printerPort ?? 80) || 80;
+    const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey : s.printerApiKey;
+    if (!host) {
+      res.json({ ok: false, sdFreeMb: null, tip: 'Enter your Tina 2 Plus v3 IP address first (e.g. 192.168.1.42).' });
+      return;
+    }
+    res.json(await testWifiConnection(host, port, apiKey));
+  });
+
+  router.post('/printer/send', async (req, res) => {
+    try {
+      const jobId = String(req.body?.jobId || '');
+      const startPrint = req.body?.startPrint !== false;
+      const nozzleTemp = Number(req.body?.nozzleTemp || 210);
+      const bedTemp = Number(req.body?.bedTemp || 55);
+      const found = getJobGcode(jobId);
+      if (!found) { res.status(404).json({ error: 'Sliced job not found — slice the model first!' }); return; }
+
+      const s = loadSettings();
+      if (s.printerMode === 'virtual') {
+        startVirtualPrint(found.meta.filename, found.meta.estimatedSeconds, nozzleTemp, bedTemp);
+        res.json({ ok: true, mode: 'virtual', message: `Started virtual print of ${found.meta.filename}!`, status: getVirtualPrinterStatus() });
+        return;
+      }
+
+      if (!s.printerHost) {
+        res.status(400).json({ error: 'No printer IP configured yet. Open Settings or switch to Virtual Printer Demo Mode.' });
+        return;
+      }
+
+      const result = await uploadGcodeToWifiPrinter(
+        s.printerHost,
+        s.printerPort,
+        s.printerApiKey,
+        found.meta.filename,
+        found.gcode,
+        startPrint,
+      );
+      const status = await getWifiPrinterStatus(s.printerHost, s.printerPort, s.printerApiKey);
+      res.json({ ...result, mode: 'wifi', status });
+    } catch (e) {
+      res.status(502).json({ error: e instanceof Error ? e.message : 'Failed to send print to Tina 2 Plus' });
+    }
+  });
+
+  router.post('/printer/command', async (req, res) => {
+    try {
+      const cmd = String(req.body?.command || '') as 'pause' | 'resume' | 'cancel' | 'home' | 'preheat' | 'cooldown';
+      const s = loadSettings();
+      if (s.printerMode === 'virtual') {
+        commandVirtualPrinter(cmd);
+        res.json({ ok: true, status: getVirtualPrinterStatus() });
+        return;
+      }
+      if (!s.printerHost) { res.status(400).json({ error: 'No printer IP configured' }); return; }
+      if (cmd === 'pause' || cmd === 'resume' || cmd === 'cancel') {
+        await sendWifiJobCommand(s.printerHost, s.printerPort, s.printerApiKey, cmd);
+      } else if (cmd === 'home') {
+        await sendWifiPrintheadHome(s.printerHost, s.printerPort, s.printerApiKey);
+      } else if (cmd === 'preheat') {
+        await sendWifiTemps(s.printerHost, s.printerPort, s.printerApiKey, 210, 55);
+      } else if (cmd === 'cooldown') {
+        await sendWifiTemps(s.printerHost, s.printerPort, s.printerApiKey, 0, 0);
+      } else {
+        res.status(400).json({ error: 'Unknown printer command' });
+        return;
+      }
+      res.json({ ok: true, status: await getWifiPrinterStatus(s.printerHost, s.printerPort, s.printerApiKey) });
+    } catch (e) {
+      res.status(502).json({ error: e instanceof Error ? e.message : 'Printer command failed' });
+    }
+  });
+
+  return router;
+}

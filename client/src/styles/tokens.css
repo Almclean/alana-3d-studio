@@ -1,0 +1,135 @@
+:root {
+  /* Warm sunlit craft-workshop palette */
+  --bg-canvas: #fffbf4;
+  --bg-surface: #ffffff;
+  --bg-soft: #f8f2e8;
+  --bg-tint: #f2e8d8;
+  --border-warm: #e8dcc8;
+  --border-strong: #d4c4a8;
+
+  /* Crisp high-contrast ink */
+  --ink: #1f2430;
+  --ink-muted: #525b6d;
+  --ink-subtle: #6b7487;
+
+  /* Tactile filament accents */
+  --coral: #e84855;
+  --coral-hover: #d13845;
+  --coral-soft: #ffe8ea;
+  --teal: #0b8a89;
+  --teal-hover: #087170;
+  --teal-soft: #e0f5f4;
+  --amber: #c97a06;
+  --amber-bright: #f59e0b;
+  --amber-soft: #fff2d6;
+  --cobalt: #1d5bd6;
+  --cobalt-soft: #e5eeff;
+  --mint: #0d8c63;
+  --mint-soft: #e1f7ef;
+  --danger: #c62828;
+  --danger-soft: #fdeaea;
+
+  /* Typography */
+  --font-display: 'Fredoka', system-ui, -apple-system, sans-serif;
+  --font-body: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Radii & tactile craft shadows */
+  --radius-sm: 10px;
+  --radius-md: 16px;
+  --radius-lg: 22px;
+  --radius-pill: 999px;
+  --shadow-card: 0 2px 0 rgba(120, 92, 54, 0.06), 0 8px 24px rgba(104, 78, 44, 0.08);
+  --shadow-btn: 0 3px 0 rgba(31, 36, 48, 0.14);
+  --shadow-coral: 0 4px 0 #b8303c, 0 8px 20px rgba(232, 72, 85, 0.22);
+  --shadow-teal: 0 3px 0 #076362;
+  --shadow-float: 0 12px 32px rgba(31, 36, 48, 0.14);
+
+  --tap-min: 48px;
+}
+
+@media (pointer: coarse) {
+  :root {
+    --tap-min: 52px;
+  }
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html {
+  font-family: var(--font-body);
+  color: var(--ink);
+  background: var(--bg-canvas);
+  line-height: 1.5;
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+  background:
+    radial-gradient(circle at 12% 8%, rgba(255, 224, 180, 0.35), transparent 36%),
+    radial-gradient(circle at 90% 10%, rgba(186, 240, 236, 0.32), transparent 32%),
+    var(--bg-canvas);
+  color: var(--ink);
+  overflow-x: hidden;
+}
+
+h1, h2, h3, h4 {
+  font-family: var(--font-display);
+  margin: 0;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+}
+
+h1 {
+  font-size: clamp(1.25rem, 1.05rem + 0.65vw, 1.7rem);
+  font-weight: 700;
+}
+
+h2 {
+  font-size: clamp(1.08rem, 0.96rem + 0.35vw, 1.3rem);
+  font-weight: 600;
+}
+
+h3 {
+  font-size: 0.98rem;
+  font-weight: 600;
+}
+
+p {
+  margin: 0;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+:where(a:any-link, button, input, select, textarea, summary, [tabindex="0"]):focus-visible {
+  outline: 3px solid var(--cobalt);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

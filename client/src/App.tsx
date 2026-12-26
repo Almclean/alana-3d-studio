@@ -1,0 +1,599 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import * as THREE from 'three';
+import { FolderOpen, Settings, Sparkles, Tablet, Wand2 } from 'lucide-react';
+import {
+  buildDoodleBlueprint,
+  buildNameplateBlueprint,
+  compileBlueprintToGeometry,
+  geometryToBinaryStl,
+} from '@shared/blueprintCompiler';
+import { createSliceSettings } from '@shared/presets';
+import type {
+  AiGenerateResponse,
+  AppSettingsPublic,
+  Blueprint3D,
+  LibraryItem,
+  MaterialId,
+  MeshStats,
+  PrintPresetId,
+  PrinterStatus,
+  SliceResult,
+  SliceSettings,
+  Vec2,
+  Vec3,
+} from '@shared/types';
+import { api } from './lib/api';
+import { loadStudioFont } from './lib/fonts';
+import { computeGeometryStats, parseModelFileToGeometry } from './lib/meshUtils';
+import { AiMakerPanel } from './components/AiMakerPanel';
+import { CreatorsPanel } from './components/CreatorsPanel';
+import { LibraryPanel } from './components/LibraryPanel';
+import { PrintPanel } from './components/PrintPanel';
+import { Viewport3D } from './components/Viewport3D';
+import { SettingsDialog } from './components/SettingsDialog';
+import { IpadQrDialog } from './components/IpadQrDialog';
+import { ConfirmDialog } from './components/ConfirmDialog';
+
+type MainTab = 'ai' | 'create' | 'library';
+type CreatorSubTab = 'nameplate' | 'voxel' | 'doodle' | 'toys';
+
+interface ToastItem {
+  id: number;
+  message: string;
+  tone: 'info' | 'success' | 'error';
+}
+
+const DEFAULT_VOXELS: Vec3[] = (() => {
+  const out: Vec3[] = [];
+  const rows = ['01100110', '11111111', '11111111', '11111111', '01111110', '00111100', '00011000'];
+  rows.forEach((r, idx) => {
+    const y = rows.length - 1 - idx;
+    for (let c = 0; c < r.length; c++) {
+      if (r[c] === '1') out.push([c - 4, y, -1], [c - 4, y, 0], [c - 4, y, 1]);
+    }
+  });
+  return out;
+})();
+
+export function App() {
+  const [activeTab, setActiveTab] = useState<MainTab>('ai');
+  const [creatorSubTab, setCreatorSubTab] = useState<CreatorSubTab>('nameplate');
+
+  const [geometry, setGeometry] = useState<THREE.BufferGeometry | null>(null);
+  const [modelTitle, setModelTitle] = useState("Alana's Star Keychain");
+  const [modelDesc, setModelDesc] = useState('Personalized 3D keychain ready for your Tina 2 Plus v3');
+  const [modelCategory, setModelCategory] = useState('keychain');
+  const [modelSource, setModelSource] = useState<LibraryItem['source']>('starter');
+  const [currentBlueprint, setCurrentBlueprint] = useState<Blueprint3D | null>(null);
+  const [currentPrompt, setCurrentPrompt] = useState('Cute cat wearing a crown');
+  const [filamentColor, setFilamentColor] = useState('#FF5A5F');
+  const [stats, setStats] = useState<MeshStats | null>(null);
+
+  // Voxel interactive state
+  const [voxels, setVoxels] = useState<Vec3[]>(DEFAULT_VOXELS);
+  const [voxelHistory, setVoxelHistory] = useState<Vec3[][]>([]);
+  const [voxelSize, setVoxelSize] = useState(5);
+  const [voxelTool, setVoxelTool] = useState<'add' | 'erase'>('add');
+  const [voxelMirrorX, setVoxelMirrorX] = useState(true);
+  const [externalDoodle, setExternalDoodle] = useState<{
+    strokes: Array<{ points: Vec2[]; width: number }>;
+    mode: 'relief' | 'cutter' | 'charm';
+    title: string;
+  } | null>(null);
+
+  // Slice & Printer state
+  const [sliceSettings, setSliceSettings] = useState<SliceSettings>(() => createSliceSettings('balanced', 'PLA'));
+  const [sliceResult, setSliceResult] = useState<SliceResult | null>(null);
+  const [viewMode, setViewMode] = useState<'solid' | 'layers'>('solid');
+  const [slicing, setSlicing] = useState(false);
+  const [sending, setSending] = useState(false);
+
+  const [appSettings, setAppSettings] = useState<AppSettingsPublic | null>(null);
+  const [libraryItems, setLibraryItems] = useState<LibraryItem[]>([]);
+  const [printerStatus, setPrinterStatus] = useState<PrinterStatus | null>(null);
+
+  // Dialogs & Toasts
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [qrOpen, setQrOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<LibraryItem | null>(null);
+  const [confirmStopOpen, setConfirmStopOpen] = useState(false);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastIdRef = useRef(1);
+  const fontRef = useRef<Awaited<ReturnType<typeof loadStudioFont>> | undefined>(undefined);
+  const activeGeoRef = useRef<THREE.BufferGeometry | null>(null);
+
+  const pushToast = useCallback((message: string, tone: 'info' | 'success' | 'error' = 'info') => {
+    const id = toastIdRef.current++;
+    setToasts((prev) => [...prev.slice(-2), { id, message, tone }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4200);
+  }, []);
+
+  const replaceGeometry = useCallback((nextGeo: THREE.BufferGeometry, scaleForStats = sliceSettings.scale) => {
+    if (activeGeoRef.current && activeGeoRef.current !== nextGeo) {
+      activeGeoRef.current.dispose();
+    }
+    activeGeoRef.current = nextGeo;
+    setGeometry(nextGeo);
+    setStats(computeGeometryStats(nextGeo, scaleForStats));
+    setSliceResult(null);
+    setViewMode('solid');
+  }, [sliceSettings.scale]);
+
+  const applyBlueprint = useCallback(async (bp: Blueprint3D, source: LibraryItem['source'] = 'creator') => {
+    try {
+      let font = fontRef.current;
+      const needsFont = bp.parts.find((p) => p.type === 'text3d');
+      if (needsFont) {
+        font = await loadStudioFont(needsFont.fontName || 'helvetiker_bold');
+        if (!needsFont.fontName || needsFont.fontName === 'helvetiker_bold') fontRef.current = font;
+      } else if (!font) {
+        font = await loadStudioFont('helvetiker_bold').catch(() => undefined);
+        fontRef.current = font;
+      }
+      const geo = compileBlueprintToGeometry(bp, font);
+      setModelTitle(bp.title);
+      setModelDesc(bp.description);
+      setModelCategory(bp.category);
+      setModelSource(source);
+      setCurrentBlueprint(bp);
+      if (bp.suggestedColor) setFilamentColor(bp.suggestedColor);
+      setSliceSettings((s) => ({ ...s, scale: 1, rotationZ: 0 }));
+      replaceGeometry(geo, 1);
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : 'Could not build 3D shape', 'error');
+    }
+  }, [replaceGeometry, pushToast]);
+
+  // Initial load: starter model, settings, library, printer status
+  useEffect(() => {
+    const starterBp = buildNameplateBlueprint({
+      text: 'ALANA',
+      shape: 'pill',
+      fontName: 'helvetiker_bold',
+      width: 72,
+      thickness: 3.6,
+      textHeight: 2.6,
+      keychainLoop: true,
+      charm: 'star',
+    });
+    void applyBlueprint(starterBp, 'starter');
+    void api.getSettings().then(setAppSettings).catch(() => {});
+    void api.listLibrary().then(setLibraryItems).catch(() => {});
+    void api.getPrinterStatus().then(setPrinterStatus).catch(() => {});
+  }, []);
+
+  // Poll printer status cleanly every 2.5s
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      void api.getPrinterStatus().then(setPrinterStatus).catch(() => {});
+    }, 2500);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Recompute mesh stats when scale changes
+  useEffect(() => {
+    if (geometry) {
+      setStats(computeGeometryStats(geometry, sliceSettings.scale));
+      setSliceResult(null);
+    }
+  }, [sliceSettings.scale, geometry]);
+
+  const applyVoxelList = useCallback((nextVoxels: Vec3[], nextSize: number, title = 'Voxel Creation') => {
+    setVoxels(nextVoxels);
+    setVoxelSize(nextSize);
+    void applyBlueprint({
+      title,
+      description: 'Interactive 3D block sculpture',
+      category: 'voxel',
+      suggestedColor: filamentColor,
+      parts: [{ type: 'voxelGrid', voxelSize: nextSize, voxels: nextVoxels }],
+    }, 'voxel');
+  }, [applyBlueprint, filamentColor]);
+
+  const handleToggleVoxel = useCallback((coord: Vec3, mode: 'add' | 'erase') => {
+    setVoxelHistory((h) => [...h.slice(-20), voxels]);
+    const targets: Vec3[] = [coord];
+    if (voxelMirrorX && coord[0] !== 0) {
+      targets.push([-coord[0], coord[1], coord[2]]);
+    }
+    const keySet = new Set(voxels.map((v) => `${v[0]},${v[1]},${v[2]}`));
+    let next = [...voxels];
+    if (mode === 'add') {
+      for (const t of targets) {
+        const k = `${t[0]},${t[1]},${t[2]}`;
+        if (!keySet.has(k)) {
+          keySet.add(k);
+          next.push(t);
+        }
+      }
+    } else {
+      const drop = new Set(targets.map((t) => `${t[0]},${t[1]},${t[2]}`));
+      next = next.filter((v) => !drop.has(`${v[0]},${v[1]},${v[2]}`));
+    }
+    applyVoxelList(next, voxelSize, modelTitle.startsWith('Voxel') ? modelTitle : 'Voxel Creation');
+  }, [voxels, voxelMirrorX, voxelSize, applyVoxelList, modelTitle]);
+
+  const handleAiResult = async (res: AiGenerateResponse) => {
+    if (res.mode === 'blueprint' && res.blueprint) {
+      await applyBlueprint(res.blueprint, 'ai');
+    } else if (res.mode === 'voxel' && res.voxel) {
+      setActiveTab('create');
+      setCreatorSubTab('voxel');
+      applyVoxelList(res.voxel.voxels, res.voxel.voxelSize, res.voxel.title);
+    } else if (res.mode === 'doodle' && res.doodle) {
+      setActiveTab('create');
+      setCreatorSubTab('doodle');
+      setExternalDoodle({ strokes: res.doodle.strokes, mode: res.doodle.mode, title: res.doodle.title });
+      const bp = buildDoodleBlueprint(res.doodle.strokes, res.doodle.mode, 4.5, res.doodle.title);
+      await applyBlueprint({ ...bp, suggestedColor: res.doodle.suggestedColor }, 'doodle');
+    } else if (res.mode === 'job' && res.jobId) {
+      pushToast('Sculpting 3D AI model in the cloud — this takes ~30–60s…', 'info');
+      const poll = async () => {
+        for (let i = 0; i < 45; i++) {
+          await new Promise((r) => setTimeout(r, 3000));
+          const st = await api.aiJobStatus(res.jobId!);
+          if (st.status === 'succeeded' && st.libraryId) {
+            const buf = await api.getLibraryStl(st.libraryId);
+            const geo = parseModelFileToGeometry(buf, `${st.title}.stl`);
+            setModelTitle(st.title);
+            setModelSource('ai');
+            replaceGeometry(geo, 1);
+            void api.listLibrary().then(setLibraryItems);
+            pushToast(`Finished sculpting "${st.title}"!`, 'success');
+            return;
+          }
+          if (st.status === 'failed') {
+            pushToast(st.error || '3D mesh generation failed', 'error');
+            return;
+          }
+        }
+      };
+      void poll();
+    }
+  };
+
+  const handleRemix = (suffix: string) => {
+    const nextPrompt = `${currentPrompt} ${suffix}`.trim();
+    setCurrentPrompt(nextPrompt);
+    void api.aiGenerate(nextPrompt, 'blueprint').then((r) => {
+      void handleAiResult(r);
+      pushToast(`Remixed with ${suffix}!`, 'success');
+    }).catch((e) => pushToast(e.message, 'error'));
+  };
+
+  const handleSlice = async (): Promise<SliceResult | null> => {
+    if (!geometry) {
+      pushToast('Create or load a 3D model first!', 'error');
+      return null;
+    }
+    setSlicing(true);
+    try {
+      const stlBytes = geometryToBinaryStl(geometry);
+      const res = await api.sliceStl(stlBytes, `${modelTitle}.stl`, sliceSettings);
+      setSliceResult(res);
+      setViewMode('layers');
+      pushToast(`Sliced ${res.layerCount} layers cleanly for Tina 2 Plus v3!`, 'success');
+      return res;
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : 'Slicing failed', 'error');
+      return null;
+    } finally {
+      setSlicing(false);
+    }
+  };
+
+  const handleSliceAndSend = async () => {
+    const sliced = sliceResult ?? await handleSlice();
+    if (!sliced) return;
+    setSending(true);
+    try {
+      const res = await api.sendToPrinter(sliced.jobId, true, sliceSettings.nozzleTemp, sliceSettings.bedTemp);
+      setPrinterStatus(res.status);
+      pushToast(res.message, 'success');
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : 'Could not send to printer', 'error');
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleExportStl = () => {
+    if (!geometry) return;
+    const stl = geometryToBinaryStl(geometry);
+    const copy = new Uint8Array(stl.byteLength);
+    copy.set(stl);
+    const url = URL.createObjectURL(new Blob([copy], { type: 'model/stl' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${modelTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_') || 'alana_model'}.stl`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleSaveLibrary = async () => {
+    if (!geometry) return;
+    try {
+      const stl = geometryToBinaryStl(geometry);
+      const item = await api.saveLibraryStl(stl, {
+        title: modelTitle,
+        description: modelDesc,
+        category: modelCategory,
+        color: filamentColor,
+        source: modelSource,
+        estimatedMinutes: sliceResult ? Math.max(1, Math.round(sliceResult.estimatedSeconds / 60)) : undefined,
+      });
+      setLibraryItems((prev) => [item, ...prev]);
+      pushToast(`Saved "${item.title}" to Alana's Library!`, 'success');
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : 'Failed to save model', 'error');
+    }
+  };
+
+  const handleImportFile = async (file: File) => {
+    try {
+      const buf = await file.arrayBuffer();
+      const geo = parseModelFileToGeometry(buf, file.name);
+      const cleanName = file.name.replace(/\.(stl|obj)$/i, '').replace(/[_-]+/g, ' ');
+      setModelTitle(cleanName || 'Imported Model');
+      setModelDesc('Imported 3D file auto-fitted to the Tina 2 Plus v3 bed');
+      setModelSource('upload');
+      setCurrentBlueprint(null);
+      setSliceSettings((s) => ({ ...s, scale: 1, rotationZ: 0 }));
+      replaceGeometry(geo, 1);
+      pushToast(`Loaded "${cleanName}" and centered on PEI plate!`, 'success');
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : 'Could not open 3D file', 'error');
+    }
+  };
+
+  const handleLoadLibraryItem = async (item: LibraryItem) => {
+    try {
+      if (item.blueprint) {
+        await applyBlueprint({ ...item.blueprint, title: item.title, suggestedColor: item.color }, item.source);
+      } else {
+        const buf = await api.getLibraryStl(item.id);
+        const geo = parseModelFileToGeometry(buf, `${item.title}.stl`);
+        setModelTitle(item.title);
+        setModelDesc(item.description);
+        setFilamentColor(item.color);
+        setModelSource(item.source);
+        setCurrentBlueprint(null);
+        setSliceSettings((s) => ({ ...s, scale: 1, rotationZ: 0 }));
+        replaceGeometry(geo, 1);
+      }
+      pushToast(`Loaded "${item.title}"!`, 'info');
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : 'Failed to load model', 'error');
+    }
+  };
+
+  const handleAutoFit = () => {
+    if (!geometry) return;
+    geometry.computeBoundingBox();
+    const bb = geometry.boundingBox!;
+    const sx = bb.max.x - bb.min.x;
+    const sy = bb.max.y - bb.min.y;
+    const sz = bb.max.z - bb.min.z;
+    const ratio = Math.min(94 / Math.max(1, sx), 94 / Math.max(1, sy), 104 / Math.max(1, sz));
+    setSliceSettings((s) => ({ ...s, scale: Number(Math.max(0.25, Math.min(2.0, ratio)).toFixed(2)) }));
+  };
+
+  const handlePrinterCmd = async (cmd: 'pause' | 'resume' | 'cancel' | 'home' | 'preheat' | 'cooldown') => {
+    try {
+      const r = await api.sendPrinterCommand(cmd);
+      setPrinterStatus(r.status);
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : 'Printer command failed', 'error');
+    }
+  };
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="brand">
+          <img src="/icon-512.png" alt="" className="brand-icon" />
+          <div className="brand-text">
+            <h1>Alana's 3D Studio</h1>
+            <span className="brand-subtitle">Entina Tina 2 Plus v3 • 100 × 110 × 100 mm</span>
+          </div>
+        </div>
+
+        <nav aria-label="Studio modes" className="mode-tabs" role="tablist">
+          {([
+            ['ai', 'AI Maker', Sparkles],
+            ['create', 'Create', Wand2],
+            ['library', 'Library', FolderOpen],
+          ] as const).map(([id, label, Icon]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              className="mode-tab"
+              aria-selected={activeTab === id}
+              onClick={() => setActiveTab(id)}
+            >
+              <Icon size={17} aria-hidden="true" />
+              <span>{label}</span>
+            </button>
+          ))}
+        </nav>
+
+        <div className="topbar-actions">
+          <button type="button" className="btn btn-soft" aria-label="iPad — open on tablet" onClick={() => setQrOpen(true)}>
+            <Tablet size={17} aria-hidden="true" />
+            <span className="hide-xs">iPad</span>
+          </button>
+          <button type="button" className="btn btn-soft" aria-label="Open printer and AI settings" onClick={() => setSettingsOpen(true)}>
+            <Settings size={18} aria-hidden="true" />
+            <span>Settings</span>
+          </button>
+        </div>
+      </header>
+
+      <main className="workspace">
+        <div className="panel-column">
+          {activeTab === 'ai' && (
+            <AiMakerPanel
+              settings={appSettings}
+              currentPrompt={currentPrompt}
+              onResult={(r) => void handleAiResult(r)}
+              onRemix={handleRemix}
+              onToast={pushToast}
+            />
+          )}
+          {activeTab === 'create' && (
+            <CreatorsPanel
+              activeSubTab={creatorSubTab}
+              onSubTabChange={(sub) => {
+                setCreatorSubTab(sub);
+                if (sub === 'voxel') applyVoxelList(voxels, voxelSize, 'Voxel Creation');
+              }}
+              voxels={voxels}
+              voxelSize={voxelSize}
+              voxelTool={voxelTool}
+              voxelMirrorX={voxelMirrorX}
+              onVoxelChange={applyVoxelList}
+              onVoxelToolChange={setVoxelTool}
+              onVoxelMirrorChange={setVoxelMirrorX}
+              onVoxelUndo={() => {
+                if (voxelHistory.length === 0) return;
+                const prev = voxelHistory[voxelHistory.length - 1];
+                setVoxelHistory((h) => h.slice(0, -1));
+                applyVoxelList(prev, voxelSize);
+              }}
+              onVoxelClear={() => {
+                setVoxelHistory((h) => [...h.slice(-20), voxels]);
+                applyVoxelList([[0, 0, 0]], voxelSize);
+              }}
+              onBlueprintChange={(bp, src) => void applyBlueprint(bp, src)}
+              externalDoodle={externalDoodle}
+              onToast={pushToast}
+            />
+          )}
+          {activeTab === 'library' && (
+            <LibraryPanel
+              items={libraryItems}
+              onImportFile={(f) => void handleImportFile(f)}
+              onLoadItem={(it) => void handleLoadLibraryItem(it)}
+              onDuplicateItem={async (it) => {
+                const dup = await api.duplicateLibraryItem(it.id);
+                setLibraryItems((prev) => [dup, ...prev]);
+                pushToast(`Duplicated "${it.title}"`, 'success');
+              }}
+              onRequestDelete={(it) => setDeleteTarget(it)}
+            />
+          )}
+        </div>
+
+        <div className="viewport-column">
+          <Viewport3D
+            geometry={geometry}
+            modelTitle={modelTitle}
+            filamentColor={filamentColor}
+            onColorChange={setFilamentColor}
+            scale={sliceSettings.scale}
+            onScaleChange={(scale) => setSliceSettings((s) => ({ ...s, scale }))}
+            rotationZ={sliceSettings.rotationZ}
+            onRotate90={() => setSliceSettings((s) => ({ ...s, rotationZ: (s.rotationZ + 90) % 360 }))}
+            onAutoFit={handleAutoFit}
+            onCenter={() => {
+              if (!geometry) return;
+              geometry.computeBoundingBox();
+              const bb = geometry.boundingBox!;
+              geometry.translate(-(bb.min.x + bb.max.x) / 2, -bb.min.y, -(bb.min.z + bb.max.z) / 2);
+              setSliceResult(null);
+            }}
+            fitsBed={stats?.fitsBed ?? true}
+            preview={sliceResult?.preview ?? null}
+            viewMode={viewMode}
+            onViewModeChange={setViewMode}
+            voxelInteraction={{
+              active: activeTab === 'create' && creatorSubTab === 'voxel',
+              tool: voxelTool,
+              mirrorX: voxelMirrorX,
+              voxelSize,
+              voxels,
+              onToggleVoxel: handleToggleVoxel,
+            }}
+          />
+        </div>
+
+        <PrintPanel
+          stats={stats}
+          settings={sliceSettings}
+          onSettingsChange={(patch) => setSliceSettings((s) => ({ ...s, ...patch }))}
+          onPresetChange={(preset: PrintPresetId) => {
+            setSliceSettings((s) => createSliceSettings(preset, s.material, { brim: s.brim, supports: s.supports, scale: s.scale, rotationZ: s.rotationZ }));
+          }}
+          onMaterialChange={(material: MaterialId) => {
+            setSliceSettings((s) => createSliceSettings(s.preset, material, { brim: s.brim, supports: s.supports, scale: s.scale, rotationZ: s.rotationZ }));
+          }}
+          sliceResult={sliceResult}
+          slicing={slicing}
+          sending={sending}
+          onSlicePreview={() => void handleSlice()}
+          onSliceAndSend={() => void handleSliceAndSend()}
+          onExportStl={handleExportStl}
+          onSaveLibrary={() => void handleSaveLibrary()}
+          printerStatus={printerStatus}
+          onPrinterCommand={(cmd) => void handlePrinterCmd(cmd)}
+          onRequestStopPrint={() => setConfirmStopOpen(true)}
+        />
+      </main>
+
+      <SettingsDialog
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        settings={appSettings}
+        onSaved={(next) => {
+          setAppSettings(next);
+          void api.getPrinterStatus().then(setPrinterStatus);
+        }}
+        onToast={pushToast}
+      />
+
+      <IpadQrDialog open={qrOpen} onClose={() => setQrOpen(false)} />
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        title="Delete saved model?"
+        message={deleteTarget ? `Remove "${deleteTarget.title}" from Alana's Library? This cannot be undone.` : ''}
+        confirmLabel="Delete"
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => {
+          if (!deleteTarget) return;
+          const target = deleteTarget;
+          setDeleteTarget(null);
+          void api.deleteLibraryItem(target.id).then(() => {
+            setLibraryItems((prev) => prev.filter((i) => i.id !== target.id));
+            pushToast(`Removed "${target.title}"`, 'info');
+          });
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmStopOpen}
+        title="Stop current print?"
+        message="This will cancel the active job on your Tina 2 Plus v3 and cool down the nozzle and PEI bed."
+        confirmLabel="Stop Print"
+        onCancel={() => setConfirmStopOpen(false)}
+        onConfirm={() => {
+          setConfirmStopOpen(false);
+          void handlePrinterCmd('cancel');
+          pushToast('Print cancelled.', 'info');
+        }}
+      />
+
+      <div className="toast-region" aria-live="polite" aria-atomic="true">
+        {toasts.map((t) => (
+          <div key={t.id} className={`toast ${t.tone}`} role={t.tone === 'error' ? 'alert' : 'status'}>
+            {t.message}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+export default App;

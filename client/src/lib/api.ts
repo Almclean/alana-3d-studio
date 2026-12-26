@@ -1,0 +1,113 @@
+import type {
+  AiGenerateResponse,
+  AiJobStatus,
+  AppSettingsPublic,
+  AppSettingsUpdate,
+  Blueprint3D,
+  DiscoveredPrinter,
+  LibraryItem,
+  PrinterStatus,
+  SliceResult,
+  SliceSettings,
+} from '@shared/types';
+
+async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    let msg = `Request failed (${res.status})`;
+    try {
+      const err = await res.json();
+      if (err?.error) msg = err.error;
+    } catch {}
+    throw new Error(msg);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  getSettings: () => jsonFetch<AppSettingsPublic>('/api/settings'),
+  saveSettings: (patch: AppSettingsUpdate) =>
+    jsonFetch<AppSettingsPublic>('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
+  uploadSampleGcode: (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return jsonFetch<{ ok: boolean; inspection: { machineType: string | null; hasG29: boolean }; settings: AppSettingsPublic }>(
+      '/api/settings/sample-gcode',
+      { method: 'POST', body: fd },
+    );
+  },
+
+  getNetworkInfo: () => jsonFetch<{ urls: string[]; primaryUrl: string; qrDataUrl: string }>('/api/network/info'),
+
+  aiGenerate: (prompt: string, style: 'blueprint' | 'voxel' | 'doodle', useMesh3d = false) =>
+    jsonFetch<AiGenerateResponse>('/api/ai/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt, style, useMesh3d }),
+    }),
+  aiJobStatus: (jobId: string) => jsonFetch<AiJobStatus>(`/api/ai/job/${jobId}`),
+
+  sliceStl: (stlBytes: Uint8Array, filename: string, settings: SliceSettings) => {
+    const fd = new FormData();
+    const copy = new Uint8Array(stlBytes.byteLength);
+    copy.set(stlBytes);
+    fd.append('file', new Blob([copy], { type: 'model/stl' }), filename);
+    fd.append('settings', JSON.stringify(settings));
+    return jsonFetch<SliceResult>('/api/slice', { method: 'POST', body: fd });
+  },
+
+  listLibrary: () => jsonFetch<LibraryItem[]>('/api/library'),
+  getLibraryStl: async (id: string): Promise<ArrayBuffer> => {
+    const res = await fetch(`/api/library/${id}/stl`);
+    if (!res.ok) throw new Error('Could not load model STL.');
+    return res.arrayBuffer();
+  },
+  saveLibraryStl: (stlBytes: Uint8Array, meta: { title: string; description: string; category: string; color: string; source: LibraryItem['source']; estimatedMinutes?: number }) => {
+    const fd = new FormData();
+    const copy = new Uint8Array(stlBytes.byteLength);
+    copy.set(stlBytes);
+    fd.append('file', new Blob([copy], { type: 'model/stl' }), `${meta.title || 'model'}.stl`);
+    fd.append('title', meta.title);
+    fd.append('description', meta.description);
+    fd.append('category', meta.category);
+    fd.append('color', meta.color);
+    fd.append('source', meta.source);
+    if (meta.estimatedMinutes) fd.append('estimatedMinutes', String(meta.estimatedMinutes));
+    return jsonFetch<LibraryItem>('/api/library', { method: 'POST', body: fd });
+  },
+  saveLibraryBlueprint: (blueprint: Blueprint3D, color: string, source: LibraryItem['source'] = 'creator') =>
+    jsonFetch<LibraryItem>('/api/library', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ blueprint, color, source }),
+    }),
+  duplicateLibraryItem: (id: string) =>
+    jsonFetch<LibraryItem>(`/api/library/${id}/duplicate`, { method: 'POST' }),
+  deleteLibraryItem: (id: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/library/${id}`, { method: 'DELETE' }),
+
+  getPrinterStatus: () => jsonFetch<PrinterStatus>('/api/printer/status'),
+  discoverPrinters: () => jsonFetch<{ printers: DiscoveredPrinter[] }>('/api/printer/discover'),
+  testPrinter: (host: string, port: number, apiKey?: string) =>
+    jsonFetch<{ ok: boolean; sdFreeMb: number | null; tip: string; status?: PrinterStatus }>('/api/printer/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host, port, apiKey }),
+    }),
+  sendToPrinter: (jobId: string, startPrint = true, nozzleTemp = 210, bedTemp = 55) =>
+    jsonFetch<{ ok: boolean; mode: string; message: string; status: PrinterStatus }>('/api/printer/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jobId, startPrint, nozzleTemp, bedTemp }),
+    }),
+  sendPrinterCommand: (command: 'pause' | 'resume' | 'cancel' | 'home' | 'preheat' | 'cooldown') =>
+    jsonFetch<{ ok: boolean; status: PrinterStatus }>('/api/printer/command', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command }),
+    }),
+};
