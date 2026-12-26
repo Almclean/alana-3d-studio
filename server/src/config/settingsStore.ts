@@ -6,6 +6,7 @@ import {
   TINA2_PLUS_SPECS,
   type AppSettingsPublic,
   type AppSettingsUpdate,
+  type GeminiThinkingLevel,
   type PrinterConnectionMode,
 } from '../../../shared/types.js';
 
@@ -44,6 +45,7 @@ export interface AppSettingsInternal {
   externalSlicerPath: string;
   geminiApiKey: string;
   geminiModel: string;
+  geminiThinkingLevel: GeminiThinkingLevel;
   openaiApiKey: string;
   meshyApiKey: string;
   tripoApiKey: string;
@@ -64,6 +66,7 @@ const DEFAULT_SETTINGS: AppSettingsInternal = {
   externalSlicerPath: '',
   geminiApiKey: '',
   geminiModel: 'gemini-helium',
+  geminiThinkingLevel: 'medium',
   openaiApiKey: '',
   meshyApiKey: '',
   tripoApiKey: '',
@@ -156,6 +159,15 @@ export function updateSettings(update: AppSettingsUpdate): AppSettingsInternal {
     next.geminiModel = cleaned || 'auto';
   }
 
+  if (
+    update.geminiThinkingLevel === 'low' ||
+    update.geminiThinkingLevel === 'medium' ||
+    update.geminiThinkingLevel === 'high' ||
+    update.geminiThinkingLevel === 'default'
+  ) {
+    next.geminiThinkingLevel = update.geminiThinkingLevel;
+  }
+
   if (update.clearOpenaiKey) next.openaiApiKey = '';
   else if (typeof update.openaiApiKey === 'string' && update.openaiApiKey.trim()) next.openaiApiKey = update.openaiApiKey.trim();
 
@@ -190,6 +202,7 @@ export function getPublicSettings(): AppSettingsPublic {
       tripo: Boolean(s.tripoApiKey),
     },
     geminiModel: s.geminiModel || 'gemini-helium',
+    geminiThinkingLevel: s.geminiThinkingLevel || 'medium',
     spoolCostPerKgUsd: s.spoolCostPerKgUsd,
   };
 }

@@ -215,8 +215,11 @@ export interface AppSettingsPublic {
     tripo: boolean;
   };
   geminiModel: string;
+  geminiThinkingLevel: GeminiThinkingLevel;
   spoolCostPerKgUsd: number;
 }
+
+export type GeminiThinkingLevel = 'low' | 'medium' | 'high' | 'default';
 
 export interface AppSettingsUpdate {
   printerMode?: PrinterConnectionMode;
@@ -231,6 +234,7 @@ export interface AppSettingsUpdate {
   externalSlicerPath?: string;
   geminiApiKey?: string;
   geminiModel?: string;
+  geminiThinkingLevel?: GeminiThinkingLevel;
   openaiApiKey?: string;
   meshyApiKey?: string;
   tripoApiKey?: string;
@@ -264,6 +268,41 @@ export interface AiGenerateResponse {
   voxel?: VoxelModel;
   doodle?: DoodleModel;
   jobId?: string;
+}
+
+export type AiGenPhase =
+  | 'connecting'
+  | 'thinking'
+  | 'streaming'
+  | 'parsing'
+  | 'fallback'
+  | 'done'
+  | 'error'
+  | 'cancelled';
+
+export interface AiTraceEvent {
+  ts: number; // elapsed ms since job start
+  phase: AiGenPhase;
+  message: string;
+}
+
+export interface AiGenJobStatus {
+  jobId: string;
+  prompt: string;
+  style: 'blueprint' | 'voxel' | 'doodle';
+  status: 'running' | 'succeeded' | 'failed' | 'cancelled';
+  phase: AiGenPhase;
+  engine?: AiGenerateResponse['engine'];
+  model?: string;
+  elapsedMs: number;
+  thoughtText: string;
+  outputChars: number;
+  thoughtTokens: number;
+  outputTokens: number;
+  chunksReceived: number;
+  trace: AiTraceEvent[];
+  result?: AiGenerateResponse;
+  error?: string;
 }
 
 export interface GeminiTestResult {

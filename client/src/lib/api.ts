@@ -1,5 +1,6 @@
 import type {
   AiGenerateResponse,
+  AiGenJobStatus,
   AiJobStatus,
   AppSettingsPublic,
   AppSettingsUpdate,
@@ -51,6 +52,15 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ prompt, style, useMesh3d }),
     }),
+  startAiJob: (prompt: string, style: 'blueprint' | 'voxel' | 'doodle', useMesh3d = false) =>
+    jsonFetch<{ jobId: string; job: AiGenJobStatus }>('/api/ai/generate-job', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt, style, useMesh3d }),
+    }),
+  getAiGenJob: (jobId: string) => jsonFetch<AiGenJobStatus>(`/api/ai/gen/${jobId}`),
+  cancelAiGenJob: (jobId: string) =>
+    jsonFetch<AiGenJobStatus>(`/api/ai/gen/${jobId}/cancel`, { method: 'POST' }),
   aiJobStatus: (jobId: string) => jsonFetch<AiJobStatus>(`/api/ai/job/${jobId}`),
   testGemini: (apiKey?: string, model?: string) =>
     jsonFetch<GeminiTestResult>('/api/ai/test-gemini', {

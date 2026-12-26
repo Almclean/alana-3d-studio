@@ -1,6 +1,12 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Radar, RefreshCw, Sparkles, Upload, Wifi, X } from 'lucide-react';
-import type { AppSettingsPublic, DiscoveredPrinter, GeminiModelOption, GeminiTestResult } from '@shared/types';
+import type {
+  AppSettingsPublic,
+  DiscoveredPrinter,
+  GeminiModelOption,
+  GeminiTestResult,
+  GeminiThinkingLevel,
+} from '@shared/types';
 import { api } from '../lib/api';
 import { useDialogLightDismiss } from '../lib/dialogUtils';
 
@@ -64,6 +70,7 @@ export function SettingsDialog({ open, onClose, settings, onSaved, onToast }: Se
   const [slicerPreference, setSlicerPreference] = useState<'builtin' | 'external'>('builtin');
   const [geminiKey, setGeminiKey] = useState('');
   const [geminiModel, setGeminiModel] = useState('gemini-helium');
+  const [geminiThinkingLevel, setGeminiThinkingLevel] = useState<GeminiThinkingLevel>('medium');
   const [openaiKey, setOpenaiKey] = useState('');
   const [meshyKey, setMeshyKey] = useState('');
   const [tripoKey, setTripoKey] = useState('');
@@ -91,6 +98,7 @@ export function SettingsDialog({ open, onClose, settings, onSaved, onToast }: Se
         setUseSampleOverrides(settings.useSampleOverrides);
         setSlicerPreference(settings.slicerPreference);
         setGeminiModel(settings.geminiModel || 'gemini-helium');
+        setGeminiThinkingLevel(settings.geminiThinkingLevel || 'medium');
       }
       setTestResult(null);
       setGeminiTestResult(null);
@@ -191,6 +199,7 @@ export function SettingsDialog({ open, onClose, settings, onSaved, onToast }: Se
         slicerPreference,
         geminiApiKey: geminiKey || undefined,
         geminiModel,
+        geminiThinkingLevel,
         openaiApiKey: openaiKey || undefined,
         meshyApiKey: meshyKey || undefined,
         tripoApiKey: tripoKey || undefined,
@@ -401,6 +410,23 @@ export function SettingsDialog({ open, onClose, settings, onSaved, onToast }: Se
                 )}
               </select>
             </div>
+          </div>
+
+          <div className="field">
+            <label htmlFor="gemini-thinking-level">Thinking Depth</label>
+            <select
+              id="gemini-thinking-level"
+              value={geminiThinkingLevel}
+              onChange={(e) => setGeminiThinkingLevel(e.target.value as GeminiThinkingLevel)}
+            >
+              <option value="low">Low — Fastest (quickest ideas)</option>
+              <option value="medium">Medium — Balanced (Default)</option>
+              <option value="high">High — Most Detailed (slower)</option>
+              <option value="default">Model Default</option>
+            </select>
+            <span className="field-hint">
+              Gemini Helium defaults to High thinking on Google's side; Medium gives great 3D designs much faster without timing out.
+            </span>
           </div>
 
           <div className="btn-row" style={{ alignItems: 'center' }}>

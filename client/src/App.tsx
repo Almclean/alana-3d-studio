@@ -10,6 +10,7 @@ import {
 import { createSliceSettings } from '@shared/presets';
 import type {
   AiGenerateResponse,
+  AiGenJobStatus,
   AppSettingsPublic,
   Blueprint3D,
   LibraryItem,
@@ -91,6 +92,11 @@ export function App() {
   const [appSettings, setAppSettings] = useState<AppSettingsPublic | null>(null);
   const [libraryItems, setLibraryItems] = useState<LibraryItem[]>([]);
   const [printerStatus, setPrinterStatus] = useState<PrinterStatus | null>(null);
+  const [aiJob, setAiJob] = useState<AiGenJobStatus | null>(null);
+  const aiPollTimerRef = useRef<number | null>(null);
+  const aiTickTimerRef = useRef<number | null>(null);
+  const activeAiJobIdRef = useRef<string | null>(null);
+  const aiJobStartClientRef = useRef<number>(0);
 
   // Dialogs & Toasts
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -254,14 +260,117 @@ export function App() {
     }
   };
 
+  const clearAiTimers = useCallback(() => {
+    if (aiPollTimerRef.current !== null) {
+      window.clearTimeout(aiPollTimerRef.current);
+      aiPollTimerRef.current = null;
+    }
+    if (aiTickTimerRef.current !== null) {
+      window.clearInterval(aiTickTimerRef.current);
+      aiTickTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => {
+    activeAiJobIdRef.current = null;
+    clearAiTimers();
+  }, [clearAiTimers]);
+
+  const cancelAiJob = useCallback(() => {
+    const jobId = activeAiJobIdRef.current;
+    if (!jobId) return;
+    activeAiJobIdRef.current = null;
+    clearAiTimers();
+    void api.cancelAiGenJob(jobId).then((job) => {
+      setAiJob(job);
+      pushToast('Creation cancelled.', 'info');
+    }).catch(() => {
+      setAiJob((prev) => (prev && prev.jobId === jobId ? { ...prev, status: 'cancelled', phase: 'cancelled' } : prev));
+      pushToast('Creation cancelled.', 'info');
+    });
+  }, [clearAiTimers, pushToast]);
+
+  const startAiJob = useCallback(async (
+    prompt: string,
+    style: 'blueprint' | 'voxel' | 'doodle',
+    useMesh3d = false,
+  ) => {
+    const clean = prompt.trim();
+    if (!clean) return;
+
+    const prevId = activeAiJobIdRef.current;
+    if (prevId) {
+      activeAiJobIdRef.current = null;
+      clearAiTimers();
+      void api.cancelAiGenJob(prevId).catch(() => {});
+    }
+
+    setCurrentPrompt(clean);
+    aiJobStartClientRef.current = Date.now();
+    try {
+      const { jobId, job } = await api.startAiJob(clean, style, useMesh3d);
+      activeAiJobIdRef.current = jobId;
+      setAiJob(job);
+
+      aiTickTimerRef.current = window.setInterval(() => {
+        if (activeAiJobIdRef.current !== jobId) return;
+        const elapsed = Date.now() - aiJobStartClientRef.current;
+        setAiJob((prev) => (prev && prev.jobId === jobId && prev.status === 'running'
+          ? { ...prev, elapsedMs: Math.max(prev.elapsedMs, elapsed) }
+          : prev));
+      }, 200);
+
+      const poll = async () => {
+        if (activeAiJobIdRef.current !== jobId) return;
+        try {
+          const latest = await api.getAiGenJob(jobId);
+          if (activeAiJobIdRef.current !== jobId) return;
+          setAiJob(latest);
+
+          if (latest.status === 'running') {
+            aiPollTimerRef.current = window.setTimeout(() => void poll(), 450);
+            return;
+          }
+
+          activeAiJobIdRef.current = null;
+          clearAiTimers();
+
+          if (latest.status === 'succeeded' && latest.result) {
+            await handleAiResult(latest.result);
+            if (latest.result.note) {
+              pushToast(latest.result.note, 'info');
+            } else if (latest.result.mode !== 'job') {
+              const title = latest.result.blueprint?.title || latest.result.voxel?.title || latest.result.doodle?.title || clean;
+              const modelSuffix =
+                (latest.result.engine === 'gemini' || latest.result.engine === 'openai') && latest.result.model
+                  ? ` with ${latest.result.engine === 'gemini' ? 'Gemini' : 'OpenAI'} (${latest.result.model})`
+                  : '';
+              pushToast(`Built "${title}"${modelSuffix}!`, 'success');
+            }
+          } else if (latest.status === 'failed') {
+            pushToast(latest.error || 'Could not generate model', 'error');
+          } else if (latest.status === 'cancelled') {
+            pushToast('Creation cancelled.', 'info');
+          }
+        } catch (err) {
+          if (activeAiJobIdRef.current !== jobId) return;
+          activeAiJobIdRef.current = null;
+          clearAiTimers();
+          pushToast(err instanceof Error ? err.message : 'Lost connection while polling AI job', 'error');
+        }
+      };
+
+      aiPollTimerRef.current = window.setTimeout(() => void poll(), 450);
+    } catch (e) {
+      clearAiTimers();
+      pushToast(e instanceof Error ? e.message : 'Could not start AI creation', 'error');
+    }
+  }, [clearAiTimers, pushToast, handleAiResult]);
+
   const handleRemix = (suffix: string) => {
     const nextPrompt = `${currentPrompt} ${suffix}`.trim();
     setCurrentPrompt(nextPrompt);
-    void api.aiGenerate(nextPrompt, 'blueprint').then((r) => {
-      void handleAiResult(r);
-      if (r.note) pushToast(r.note, 'info');
-      else pushToast(`Remixed with ${suffix}!`, 'success');
-    }).catch((e) => pushToast(e.message, 'error'));
+    void startAiJob(nextPrompt, 'blueprint', false);
   };
 
   const handleSlice = async (): Promise<SliceResult | null> => {
@@ -439,7 +548,9 @@ export function App() {
             <AiMakerPanel
               settings={appSettings}
               currentPrompt={currentPrompt}
-              onResult={(r) => void handleAiResult(r)}
+              aiJob={aiJob}
+              onStartJob={startAiJob}
+              onCancelJob={cancelAiJob}
               onRemix={handleRemix}
               onToast={pushToast}
             />
@@ -510,6 +621,7 @@ export function App() {
             preview={sliceResult?.preview ?? null}
             viewMode={viewMode}
             onViewModeChange={setViewMode}
+            aiJob={aiJob}
             voxelInteraction={{
               active: activeTab === 'create' && creatorSubTab === 'voxel',
               tool: voxelTool,

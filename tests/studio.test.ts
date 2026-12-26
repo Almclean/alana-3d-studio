@@ -18,7 +18,7 @@ import {
   testGeminiConnection,
 } from '../server/dist/server/src/ai/llmGenerator.js';
 import { composeOfflineBlueprint, composeOfflineDoodle, composeOfflineVoxel } from '../server/dist/server/src/ai/offlineComposer.js';
-import { REPO_ROOT } from '../server/dist/server/src/config/settingsStore.js';
+import { DATA_DIR, REPO_ROOT, loadSettings, saveSettings } from '../server/dist/server/src/config/settingsStore.js';
 import { sanitizeTinaFilename } from '../server/dist/server/src/config/tina2PlusProfile.js';
 import { sliceWithBuiltin } from '../server/dist/server/src/slicer/builtinSlicer.js';
 import { inspectSampleGcode, parseGcodeToPreview } from '../server/dist/server/src/slicer/gcodeAnalyzer.js';
@@ -405,5 +405,193 @@ test('listAvailableGeminiModels filters non-text models, strips models/ prefix, 
     );
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('POST /api/ai/generate-job streams Gemini SSE thoughts, blueprint, and token trace', async () => {
+  const settingsPath = path.join(DATA_DIR, 'settings.json');
+  const hadSettings = fs.existsSync(settingsPath);
+  const prevRaw = hadSettings ? fs.readFileSync(settingsPath, 'utf8') : null;
+  const originalFetch = globalThis.fetch;
+  clearGeminiModelCache();
+
+  saveSettings({
+    geminiApiKey: 'test-sse-key',
+    geminiModel: 'gemini-helium',
+    geminiThinkingLevel: 'medium',
+  });
+
+  let capturedUrl = '';
+  let capturedHeaderKey: string | null = null;
+  let capturedBody: Record<string, unknown> = {};
+
+  const blueprintJson = JSON.stringify({
+    title: 'Helium Star Crown',
+    description: 'Sparkly star crown designed via SSE',
+    category: 'decor',
+    autoBase: false,
+    suggestedColor: '#F59E0B',
+    parts: [{ name: 'star', type: 'star', outerRadius: 20, innerRadius: 9, depth: 8, position: [0, 4, 0] }],
+  });
+
+  const encoder = new TextEncoder();
+  const sseChunks = [
+    `data: ${JSON.stringify({
+      candidates: [{ content: { parts: [{ thought: true, text: '**Planning shape**\nDesigning a cute star crown.' }] } }],
+      usageMetadata: { thoughtsTokenCount: 42 },
+    })}\n\n`,
+    `data: ${JSON.stringify({
+      candidates: [{ content: { parts: [{ text: blueprintJson }] } }],
+      usageMetadata: { thoughtsTokenCount: 42, candidatesTokenCount: 120 },
+    })}\n\n`,
+  ];
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.startsWith('http://127.0.0.1:')) {
+      return originalFetch(input, init);
+    }
+    capturedUrl = url;
+    capturedHeaderKey = new Headers(init?.headers).get('x-goog-api-key');
+    capturedBody = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+    const stream = new ReadableStream({
+      start(controller) {
+        for (const chunk of sseChunks) {
+          controller.enqueue(encoder.encode(chunk));
+        }
+        controller.close();
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+    });
+  }) as typeof fetch;
+
+  const portRef = { value: 0 };
+  const server = http.createServer(createApp(portRef));
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  portRef.value = addr.port;
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const startRes = await originalFetch(`${base}/api/ai/generate-job`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'star crown', style: 'blueprint' }),
+    });
+    assert.equal(startRes.status, 202);
+    const { jobId } = await startRes.json() as { jobId: string };
+    assert.ok(jobId);
+
+    let job: {
+      status: string;
+      model?: string;
+      chunksReceived: number;
+      thoughtText: string;
+      thoughtTokens: number;
+      outputTokens: number;
+      trace: Array<{ phase: string; message: string }>;
+      result?: { engine: string; blueprint?: { title: string } };
+    } | null = null;
+
+    for (let i = 0; i < 40; i++) {
+      const pollRes = await originalFetch(`${base}/api/ai/gen/${jobId}`);
+      assert.equal(pollRes.status, 200);
+      job = await pollRes.json() as typeof job;
+      if (job && job.status !== 'running') break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    assert.ok(job);
+    assert.equal(job.status, 'succeeded');
+    assert.equal(job.model, 'gemini-helium');
+    assert.ok(job.chunksReceived >= 2, `Expected >= 2 chunks, got ${job.chunksReceived}`);
+    assert.ok(job.thoughtText.includes('Designing a cute star crown.'), job.thoughtText);
+    assert.equal(job.thoughtTokens, 42);
+    assert.equal(job.outputTokens, 120);
+    assert.ok(job.trace.length >= 3, `Expected >= 3 trace entries, got ${job.trace.length}`);
+    assert.equal(job.result?.engine, 'gemini');
+    assert.equal(job.result?.blueprint?.title, 'Helium Star Crown');
+
+    assert.ok(capturedUrl.includes('/models/gemini-helium:streamGenerateContent?alt=sse'), capturedUrl);
+    assert.equal(capturedHeaderKey, 'test-sse-key');
+    const genCfg = capturedBody.generationConfig as { thinkingConfig?: { includeThoughts?: boolean; thinkingLevel?: string } };
+    assert.equal(genCfg?.thinkingConfig?.includeThoughts, true);
+    assert.equal(genCfg?.thinkingConfig?.thinkingLevel, 'MEDIUM');
+  } finally {
+    server.close();
+    globalThis.fetch = originalFetch;
+    clearGeminiModelCache();
+    if (hadSettings && prevRaw !== null) fs.writeFileSync(settingsPath, prevRaw, 'utf8');
+    else if (fs.existsSync(settingsPath)) fs.unlinkSync(settingsPath);
+  }
+});
+
+test('POST /api/ai/gen/:jobId/cancel aborts an in-flight Gemini stream cleanly', async () => {
+  const settingsPath = path.join(DATA_DIR, 'settings.json');
+  const hadSettings = fs.existsSync(settingsPath);
+  const prevRaw = hadSettings ? fs.readFileSync(settingsPath, 'utf8') : null;
+  const originalFetch = globalThis.fetch;
+  clearGeminiModelCache();
+
+  saveSettings({
+    geminiApiKey: 'test-cancel-key',
+    geminiModel: 'gemini-helium',
+    geminiThinkingLevel: 'medium',
+  });
+
+  let sawAbort = false;
+  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.startsWith('http://127.0.0.1:')) {
+      return originalFetch(input, init);
+    }
+    return new Promise<Response>((_resolve, reject) => {
+      const sig = init?.signal;
+      const fail = () => {
+        sawAbort = true;
+        const e = new Error('Aborted');
+        e.name = 'AbortError';
+        reject(e);
+      };
+      if (sig?.aborted) { fail(); return; }
+      sig?.addEventListener('abort', fail, { once: true });
+    });
+  }) as typeof fetch;
+
+  const portRef = { value: 0 };
+  const server = http.createServer(createApp(portRef));
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  portRef.value = addr.port;
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const startRes = await originalFetch(`${base}/api/ai/generate-job`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'giant castle', style: 'blueprint' }),
+    });
+    assert.equal(startRes.status, 202);
+    const { jobId } = await startRes.json() as { jobId: string };
+
+    await new Promise((r) => setTimeout(r, 30));
+    const cancelRes = await originalFetch(`${base}/api/ai/gen/${jobId}/cancel`, { method: 'POST' });
+    assert.equal(cancelRes.status, 200);
+    const cancelled = await cancelRes.json() as { status: string; phase: string };
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(cancelled.phase, 'cancelled');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sawAbort, true);
+  } finally {
+    server.close();
+    globalThis.fetch = originalFetch;
+    clearGeminiModelCache();
+    if (hadSettings && prevRaw !== null) fs.writeFileSync(settingsPath, prevRaw, 'utf8');
+    else if (fs.existsSync(settingsPath)) fs.unlinkSync(settingsPath);
   }
 });

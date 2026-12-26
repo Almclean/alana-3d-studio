@@ -3,6 +3,7 @@ import multer from 'multer';
 import QRCode from 'qrcode';
 import type { AppSettingsUpdate, SliceSettings } from '../../../shared/types.js';
 import { createSliceSettings } from '../../../shared/presets.js';
+import { cancelAiGenerationJob, getAiGenerationJob, startAiGenerationJob } from '../ai/aiJobManager.js';
 import { generateWithAi, listAvailableGeminiModels, testGeminiConnection } from '../ai/llmGenerator.js';
 import { hasMesh3dProvider, pollMesh3dJob, startMesh3dJob } from '../ai/mesh3dApi.js';
 import { sanitizeBlueprint } from '../ai/blueprintSchema.js';
@@ -170,6 +171,30 @@ export function createApiRouter(getPort: () => number): Router {
     const typedKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
     const apiKey = typedKey || s.geminiApiKey;
     res.json(await listAvailableGeminiModels(apiKey));
+  });
+
+  router.post('/ai/generate-job', (req, res) => {
+    const prompt = String(req.body?.prompt || '').trim();
+    const style = req.body?.style === 'voxel' || req.body?.style === 'doodle' ? req.body.style : 'blueprint';
+    const useMesh3d = Boolean(req.body?.useMesh3d);
+    if (!prompt) {
+      res.status(400).json({ error: 'Type an idea first — like "cute cat wearing a crown"!' });
+      return;
+    }
+    const job = startAiGenerationJob(prompt, style, useMesh3d);
+    res.status(202).json({ jobId: job.jobId, job });
+  });
+
+  router.get('/ai/gen/:jobId', (req, res) => {
+    const job = getAiGenerationJob(req.params.jobId);
+    if (!job) { res.status(404).json({ error: 'AI generation job not found.' }); return; }
+    res.json(job);
+  });
+
+  router.post('/ai/gen/:jobId/cancel', (req, res) => {
+    const job = cancelAiGenerationJob(req.params.jobId);
+    if (!job) { res.status(404).json({ error: 'AI generation job not found.' }); return; }
+    res.json(job);
   });
 
   // --- Model Inspect & Auto-Fit Upload Helper ---

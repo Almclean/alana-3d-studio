@@ -10,11 +10,13 @@ import {
   Play,
   RotateCw,
   Scan,
+  Sparkles,
 } from 'lucide-react';
 import {
   FILAMENT_COLORS,
   TINA2_PLUS_SPECS,
   printerToThree,
+  type AiGenJobStatus,
   type LayerPreviewData,
   type Vec3,
 } from '@shared/types';
@@ -44,6 +46,7 @@ interface Viewport3DProps {
   viewMode: 'solid' | 'layers';
   onViewModeChange: (mode: 'solid' | 'layers') => void;
   voxelInteraction: VoxelInteractionProps;
+  aiJob?: AiGenJobStatus | null;
 }
 
 function createPeiPlateTexture(): THREE.CanvasTexture {
@@ -133,6 +136,7 @@ export function Viewport3D({
   viewMode,
   onViewModeChange,
   voxelInteraction,
+  aiJob,
 }: Viewport3DProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [webglError, setWebglError] = useState(false);
@@ -546,6 +550,39 @@ export function Viewport3D({
             </button>
           </div>
         </div>
+
+        {aiJob?.status === 'running' && (() => {
+          const modelName = aiJob.model || aiJob.engine || 'AI';
+          const sec = (Math.max(0, aiJob.elapsedMs) / 1000).toFixed(1);
+          const headline = aiJob.phase === 'streaming'
+            ? `Sculpting blueprint with ${modelName}… ${sec}s`
+            : aiJob.phase === 'parsing'
+              ? `Checking geometry… ${sec}s`
+              : aiJob.phase === 'thinking'
+                ? `Thinking with ${modelName}… ${sec}s`
+                : `Connecting to ${modelName}… ${sec}s`;
+          const thoughtLines = aiJob.thoughtText
+            .replace(/\*\*/g, '')
+            .replace(/__/g, '')
+            .split(/\n+/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+          const sub = thoughtLines[thoughtLines.length - 1]
+            || (aiJob.outputChars > 0
+              ? `Streaming 3D model (${aiJob.outputChars} chars)…`
+              : 'Waiting for first response from API…');
+          return (
+            <div className="viewport-thinking-banner" role="status" aria-live="polite">
+              <span className="thinking-pulse" style={{ width: 28, height: 28 }} aria-hidden="true">
+                <Sparkles size={14} className="thinking-spin" />
+              </span>
+              <div className="viewport-thinking-text">
+                <span className="thinking-title" style={{ fontSize: '0.84rem' }}>{headline}</span>
+                <span className="viewport-thinking-sub">{sub}</span>
+              </div>
+            </div>
+          );
+        })()}
       </div>
 
       {viewMode === 'layers' && preview && totalLayers > 0 && (

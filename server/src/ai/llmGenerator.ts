@@ -1,15 +1,32 @@
 import { createHash } from 'node:crypto';
 import type {
   AiGenerateResponse,
+  AiGenPhase,
   Blueprint3D,
   DoodleModel,
   GeminiModelsResponse,
   GeminiTestResult,
+  GeminiThinkingLevel,
   VoxelModel,
 } from '../../../shared/types.js';
 import { loadSettings } from '../config/settingsStore.js';
 import { sanitizeBlueprint, sanitizeDoodleModel, sanitizeVoxelModel } from './blueprintSchema.js';
 import { composeOfflineBlueprint, composeOfflineDoodle, composeOfflineVoxel } from './offlineComposer.js';
+
+export interface AiGenerationCallbacks {
+  signal?: AbortSignal;
+  onTrace?: (
+    phase: AiGenPhase,
+    message: string,
+    meta?: { engine?: AiGenerateResponse['engine']; model?: string },
+  ) => void;
+  onChunk?: (delta: {
+    thoughtDelta?: string;
+    outputDelta?: string;
+    thoughtTokens?: number;
+    outputTokens?: number;
+  }) => void;
+}
 
 export const DEFAULT_GEMINI_MODELS = [
   'gemini-helium',
@@ -71,21 +88,79 @@ interface GeminiGenerateJson {
       parts?: GeminiResponsePart[];
     };
   }>;
+  usageMetadata?: {
+    thoughtsTokenCount?: number;
+    candidatesTokenCount?: number;
+  };
 }
 
-function extractGeminiText(json: GeminiGenerateJson): string {
-  const parts = json.candidates?.[0]?.content?.parts ?? [];
-  const answerParts = parts.filter((p) => !p.thought && typeof p.text === 'string');
-  const chosen = answerParts.length > 0 ? answerParts : parts.filter((p) => typeof p.text === 'string');
-  return chosen.map((p) => p.text ?? '').join('\n').trim();
+function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  return (err as { name?: string }).name === 'AbortError';
 }
 
-function isGenerationConfigError(status: number, message: string): boolean {
+function makeAbortError(message = 'Cancelled by user.'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function supportsThinkingLevel(modelId: string): boolean {
+  return /^gemini-(helium|4-|3(\.\d+)?-)/i.test(modelId);
+}
+
+function mapThinkingLevel(level?: GeminiThinkingLevel): 'LOW' | 'MEDIUM' | 'HIGH' | undefined {
+  if (level === 'low') return 'LOW';
+  if (level === 'medium') return 'MEDIUM';
+  if (level === 'high') return 'HIGH';
+  return undefined;
+}
+
+function isThinkingConfigError(status: number, message: string): boolean {
+  return (
+    status === 400 &&
+    !/api[\s_-]*key/i.test(message) &&
+    /(thinkingConfig|thinking_config|thinkingLevel|thinking_level|includeThoughts|include_thoughts)/i.test(message)
+  );
+}
+
+function isResponseMimeError(status: number, message: string): boolean {
   return (
     status === 400 &&
     !/api[\s_-]*key/i.test(message) &&
     /(responseMimeType|response_mime_type|generationConfig|json\s*mode)/i.test(message)
   );
+}
+
+type GeminiConfigMode = 'full' | 'jsonOnly' | 'bare';
+
+function buildGeminiBody(
+  modelId: string,
+  systemPrompt: string,
+  userPrompt: string,
+  configMode: GeminiConfigMode,
+  thinkingLevel?: 'LOW' | 'MEDIUM' | 'HIGH',
+  includeThoughts?: boolean,
+): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    systemInstruction: { parts: [{ text: systemPrompt }] },
+    contents: [{ parts: [{ text: userPrompt }] }],
+  };
+  if (configMode === 'full') {
+    const genConfig: Record<string, unknown> = { responseMimeType: 'application/json' };
+    if (supportsThinkingLevel(modelId)) {
+      const thinkingConfig: Record<string, unknown> = {};
+      if (includeThoughts) thinkingConfig.includeThoughts = true;
+      if (thinkingLevel) thinkingConfig.thinkingLevel = thinkingLevel;
+      if (Object.keys(thinkingConfig).length > 0) {
+        genConfig.thinkingConfig = thinkingConfig;
+      }
+    }
+    body.generationConfig = genConfig;
+  } else if (configMode === 'jsonOnly') {
+    body.generationConfig = { responseMimeType: 'application/json' };
+  }
+  return body;
 }
 
 const BLUEPRINT_SYSTEM_PROMPT = `You are a 3D toy designer for an 8-12 year old girl using an Entina Tina 2 Plus v3 FDM 3D printer (build volume 100x110x100mm, Y-up preview space where Y=0 is the heated bed).
@@ -132,22 +207,75 @@ type SingleGeminiResult =
   | { ok: true; text: string; model: string }
   | { ok: false; status: number; message: string };
 
-async function callGeminiSingleModel(
-  apiKey: string,
-  modelId: string,
-  systemPrompt: string,
-  userPrompt: string,
-  timeoutMs: number,
-): Promise<SingleGeminiResult> {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
-  const send = async (includeGenerationConfig: boolean) => {
-    const body: Record<string, unknown> = {
-      systemInstruction: { parts: [{ text: systemPrompt }] },
-      contents: [{ parts: [{ text: userPrompt }] }],
-    };
-    if (includeGenerationConfig) {
-      body.generationConfig = { responseMimeType: 'application/json' };
+interface SingleGeminiParams {
+  apiKey: string;
+  modelId: string;
+  systemPrompt: string;
+  userPrompt: string;
+  stream: boolean;
+  thinkingLevel?: 'LOW' | 'MEDIUM' | 'HIGH';
+  includeThoughts: boolean;
+  totalTimeoutMs: number;
+  idleTimeoutMs: number;
+  callbacks?: AiGenerationCallbacks;
+}
+
+async function callGeminiSingleModel(params: SingleGeminiParams): Promise<SingleGeminiResult> {
+  const {
+    apiKey,
+    modelId,
+    systemPrompt,
+    userPrompt,
+    stream,
+    thinkingLevel,
+    includeThoughts,
+    totalTimeoutMs,
+    idleTimeoutMs,
+    callbacks,
+  } = params;
+
+  const action = stream ? 'streamGenerateContent?alt=sse' : 'generateContent';
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:${action}`;
+
+  const attemptController = new AbortController();
+  let abortReason: 'user' | 'total' | 'idle' | null = null;
+
+  const onUserAbort = () => {
+    abortReason = 'user';
+    attemptController.abort();
+  };
+  if (callbacks?.signal) {
+    if (callbacks.signal.aborted) {
+      throw makeAbortError();
     }
+    callbacks.signal.addEventListener('abort', onUserAbort, { once: true });
+  }
+
+  const totalTimer = setTimeout(() => {
+    abortReason = 'total';
+    attemptController.abort();
+  }, totalTimeoutMs);
+
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const resetIdleTimer = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    if (stream && idleTimeoutMs > 0) {
+      idleTimer = setTimeout(() => {
+        abortReason = 'idle';
+        attemptController.abort();
+      }, idleTimeoutMs);
+    }
+  };
+
+  const cleanup = () => {
+    clearTimeout(totalTimer);
+    if (idleTimer) clearTimeout(idleTimer);
+    callbacks?.signal?.removeEventListener('abort', onUserAbort);
+  };
+
+  const send = async (configMode: GeminiConfigMode) => {
+    resetIdleTimer();
+    const body = buildGeminiBody(modelId, systemPrompt, userPrompt, configMode, thinkingLevel, includeThoughts);
     return fetch(url, {
       method: 'POST',
       headers: {
@@ -155,26 +283,145 @@ async function callGeminiSingleModel(
         'x-goog-api-key': apiKey,
       },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: attemptController.signal,
     });
   };
 
-  let res = await send(true);
-  if (!res.ok) {
-    let msg = await parseApiError(res, 'Gemini');
-    if (isGenerationConfigError(res.status, msg)) {
-      res = await send(false);
-      if (!res.ok) {
-        msg = await parseApiError(res, 'Gemini');
-        return { ok: false, status: res.status, message: msg };
+  try {
+    let configMode: GeminiConfigMode = 'full';
+    let res = await send(configMode);
+
+    for (let step = 0; step < 2 && !res.ok; step++) {
+      const msg = await parseApiError(res, 'Gemini');
+      if (configMode === 'full' && isThinkingConfigError(res.status, msg)) {
+        configMode = 'jsonOnly';
+        callbacks?.onTrace?.('connecting', `Retrying ${modelId} without thinkingConfig…`, { engine: 'gemini', model: modelId });
+        res = await send(configMode);
+        continue;
       }
-    } else {
+      if ((configMode === 'full' || configMode === 'jsonOnly') && isResponseMimeError(res.status, msg)) {
+        configMode = 'bare';
+        callbacks?.onTrace?.('connecting', `Retrying ${modelId} without JSON mode config…`, { engine: 'gemini', model: modelId });
+        res = await send(configMode);
+        continue;
+      }
       return { ok: false, status: res.status, message: msg };
     }
-  }
 
-  const json = await res.json() as GeminiGenerateJson;
-  return { ok: true, text: extractGeminiText(json), model: modelId };
+    if (!res.ok) {
+      const msg = await parseApiError(res, 'Gemini');
+      return { ok: false, status: res.status, message: msg };
+    }
+
+    let answerText = '';
+    let fallbackAllText = '';
+    let sawThought = false;
+    let sawOutput = false;
+
+    const processChunk = (chunk: GeminiGenerateJson) => {
+      const parts = chunk.candidates?.[0]?.content?.parts ?? [];
+      for (const p of parts) {
+        if (typeof p.text !== 'string' || !p.text) continue;
+        fallbackAllText += p.text;
+        if (p.thought === true) {
+          if (!sawThought) {
+            sawThought = true;
+            callbacks?.onTrace?.('thinking', `${modelId} is thinking…`, { engine: 'gemini', model: modelId });
+          }
+          callbacks?.onChunk?.({ thoughtDelta: p.text });
+        } else {
+          if (!sawOutput) {
+            sawOutput = true;
+            callbacks?.onTrace?.('streaming', `Receiving 3D model blueprint from ${modelId}…`, { engine: 'gemini', model: modelId });
+          }
+          answerText += p.text;
+          callbacks?.onChunk?.({ outputDelta: p.text });
+        }
+      }
+      const usage = chunk.usageMetadata;
+      if (usage && (typeof usage.thoughtsTokenCount === 'number' || typeof usage.candidatesTokenCount === 'number')) {
+        callbacks?.onChunk?.({
+          thoughtTokens: typeof usage.thoughtsTokenCount === 'number' ? usage.thoughtsTokenCount : undefined,
+          outputTokens: typeof usage.candidatesTokenCount === 'number' ? usage.candidatesTokenCount : undefined,
+        });
+      }
+    };
+
+    const parseSseLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line.startsWith('data:')) return;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') return;
+      try {
+        const chunk = JSON.parse(payload) as GeminiGenerateJson;
+        processChunk(chunk);
+      } catch {
+        // Ignore malformed/partial heartbeat events
+      }
+    };
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const isSse = stream && (contentType.includes('text/event-stream') || !contentType.includes('application/json'));
+
+    if (isSse && res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      try {
+        while (true) {
+          resetIdleTimer();
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split(/\r?\n/);
+            buffer = lines.pop() ?? '';
+            for (const line of lines) {
+              parseSseLine(line);
+            }
+          }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          const trimmed = buffer.trim();
+          if (trimmed.startsWith('data:')) {
+            for (const line of trimmed.split(/\r?\n/)) parseSseLine(line);
+          } else {
+            try {
+              processChunk(JSON.parse(trimmed) as GeminiGenerateJson);
+            } catch {
+              // ignore trailing non-JSON buffer
+            }
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } else if (res.body || typeof res.json === 'function') {
+      const rawText = await res.text();
+      if (rawText.trim().startsWith('data:')) {
+        for (const line of rawText.split(/\r?\n/)) parseSseLine(line);
+      } else if (rawText.trim()) {
+        processChunk(JSON.parse(rawText) as GeminiGenerateJson);
+      }
+    }
+
+    const finalText = (answerText || fallbackAllText).trim();
+    return { ok: true, text: finalText, model: modelId };
+  } catch (err) {
+    if (abortReason === 'user' || callbacks?.signal?.aborted) {
+      throw makeAbortError();
+    }
+    if (abortReason === 'idle') {
+      throw new Error(`Gemini stream timed out after ${Math.round(idleTimeoutMs / 1000)}s with no data`);
+    }
+    if (abortReason === 'total') {
+      throw new Error(`Gemini timed out after ${Math.round(totalTimeoutMs / 1000)}s`);
+    }
+    throw err;
+  } finally {
+    cleanup();
+  }
 }
 
 function modelFamilyRank(id: string): number {
@@ -256,7 +503,12 @@ async function discoverGeminiModels(apiKey: string, excludeSet: Set<string>): Pr
 export interface CallGeminiOptions {
   preferredModel?: string;
   allowFallbackOnExplicit?: boolean;
-  timeoutMs?: number;
+  stream?: boolean;
+  thinkingLevel?: GeminiThinkingLevel;
+  includeThoughts?: boolean;
+  totalTimeoutMs?: number;
+  idleTimeoutMs?: number;
+  callbacks?: AiGenerationCallbacks;
 }
 
 async function callGemini(
@@ -268,7 +520,12 @@ async function callGemini(
   const cleanKey = apiKey.trim();
   const preferred = normalizeModelId(options?.preferredModel || 'auto') || 'auto';
   const allowFallback = preferred === 'auto' || options?.allowFallbackOnExplicit !== false;
-  const timeoutMs = options?.timeoutMs ?? 25000;
+  const stream = options?.stream ?? false;
+  const mappedThinking = mapThinkingLevel(options?.thinkingLevel);
+  const includeThoughts = options?.includeThoughts ?? false;
+  const totalTimeoutMs = options?.totalTimeoutMs ?? 300_000;
+  const idleTimeoutMs = options?.idleTimeoutMs ?? 90_000;
+  const callbacks = options?.callbacks;
   const cacheKey = getCacheKey(cleanKey, preferred);
   const cached = workingModelCache.get(cacheKey);
 
@@ -292,8 +549,34 @@ async function callGemini(
   const tryList = async (models: string[]): Promise<{ text: string; model: string } | null> => {
     for (const modelId of models) {
       if (tried.has(modelId)) continue;
+      if (callbacks?.signal?.aborted) throw makeAbortError();
       tried.add(modelId);
-      const result = await callGeminiSingleModel(cleanKey, modelId, systemPrompt, userPrompt, timeoutMs);
+      const levelNote = supportsThinkingLevel(modelId) && mappedThinking
+        ? ` (thinking: ${mappedThinking.toLowerCase()})`
+        : '';
+      callbacks?.onTrace?.('connecting', `Connecting to ${modelId}${levelNote}…`, { engine: 'gemini', model: modelId });
+
+      let result: SingleGeminiResult;
+      try {
+        result = await callGeminiSingleModel({
+          apiKey: cleanKey,
+          modelId,
+          systemPrompt,
+          userPrompt,
+          stream,
+          thinkingLevel: mappedThinking,
+          includeThoughts,
+          totalTimeoutMs,
+          idleTimeoutMs,
+          callbacks,
+        });
+      } catch (err) {
+        if (isAbortError(err) || callbacks?.signal?.aborted) {
+          throw makeAbortError();
+        }
+        throw err;
+      }
+
       if (result.ok) {
         workingModelCache.set(cacheKey, modelId);
         return { text: result.text, model: modelId };
@@ -307,6 +590,7 @@ async function callGemini(
         }
         sawRetryable = true;
         lastError = result.message;
+        callbacks?.onTrace?.('connecting', `${modelId} returned HTTP ${result.status} — trying next model…`, { engine: 'gemini', model: modelId });
         continue;
       }
       throw new Error(result.message);
@@ -318,6 +602,8 @@ async function callGemini(
   if (firstHit) return firstHit;
 
   if (sawRetryable && allowFallback) {
+    if (callbacks?.signal?.aborted) throw makeAbortError();
+    callbacks?.onTrace?.('connecting', 'Checking available models via /v1beta/models…', { engine: 'gemini' });
     const discovered = await discoverGeminiModels(cleanKey, tried);
     const secondHit = await tryList(discovered);
     if (secondHit) return secondHit;
@@ -336,7 +622,10 @@ export async function testGeminiConnection(apiKey: string, preferredModel = 'gem
     const { model } = await callGemini(cleanKey, 'Return only valid JSON: {"ok":true}', 'Ping', {
       preferredModel: preferred,
       allowFallbackOnExplicit: preferred === 'auto',
-      timeoutMs: 12000,
+      stream: false,
+      thinkingLevel: 'low',
+      includeThoughts: false,
+      totalTimeoutMs: 30_000,
     });
     return { ok: true, model, message: `Connected! Using ${model}` };
   } catch (e) {
@@ -348,38 +637,81 @@ export async function testGeminiConnection(apiKey: string, preferredModel = 'gem
   }
 }
 
-async function callOpenAI(apiKey: string, systemPrompt: string, userPrompt: string): Promise<{ text: string; model: string }> {
+async function callOpenAI(
+  apiKey: string,
+  systemPrompt: string,
+  userPrompt: string,
+  callbacks?: AiGenerationCallbacks,
+): Promise<{ text: string; model: string }> {
   const model = 'gpt-4o-mini';
-  const res = await fetch('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-      temperature: 0.7,
-    }),
-    signal: AbortSignal.timeout(25000),
-  });
-  if (!res.ok) throw new Error(await parseApiError(res, 'OpenAI'));
-  const json = await res.json() as { choices?: Array<{ message?: { content?: string } }> };
-  return { text: json.choices?.[0]?.message?.content || '', model };
+  callbacks?.onTrace?.('connecting', `Connecting to OpenAI (${model})…`, { engine: 'openai', model });
+
+  const attemptController = new AbortController();
+  let timedOut = false;
+  const onUserAbort = () => attemptController.abort();
+  if (callbacks?.signal) {
+    if (callbacks.signal.aborted) throw makeAbortError();
+    callbacks.signal.addEventListener('abort', onUserAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    attemptController.abort();
+  }, 90_000);
+
+  try {
+    const res = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+        temperature: 0.7,
+      }),
+      signal: attemptController.signal,
+    });
+    if (!res.ok) throw new Error(await parseApiError(res, 'OpenAI'));
+    const json = await res.json() as { choices?: Array<{ message?: { content?: string } }> };
+    const text = json.choices?.[0]?.message?.content || '';
+    callbacks?.onChunk?.({ outputDelta: text });
+    return { text, model };
+  } catch (err) {
+    if (callbacks?.signal?.aborted) throw makeAbortError();
+    if (timedOut) throw new Error('OpenAI timed out after 90s');
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    callbacks?.signal?.removeEventListener('abort', onUserAbort);
+  }
 }
 
-export async function generateWithAi(prompt: string, style: 'blueprint' | 'voxel' | 'doodle'): Promise<AiGenerateResponse> {
+export async function generateWithAi(
+  prompt: string,
+  style: 'blueprint' | 'voxel' | 'doodle',
+  callbacks?: AiGenerationCallbacks,
+): Promise<AiGenerateResponse> {
   const settings = loadSettings();
   const sysPrompt = style === 'voxel' ? VOXEL_SYSTEM_PROMPT : style === 'doodle' ? DOODLE_SYSTEM_PROMPT : BLUEPRINT_SYSTEM_PROMPT;
 
   const tryProvider = async (engine: 'gemini' | 'openai', key: string): Promise<AiGenerateResponse | null> => {
     const { text: rawText, model } = engine === 'gemini'
-      ? await callGemini(key, sysPrompt, prompt, { preferredModel: settings.geminiModel })
-      : await callOpenAI(key, sysPrompt, prompt);
+      ? await callGemini(key, sysPrompt, prompt, {
+        preferredModel: settings.geminiModel,
+        stream: true,
+        thinkingLevel: settings.geminiThinkingLevel,
+        includeThoughts: true,
+        totalTimeoutMs: 300_000,
+        idleTimeoutMs: 90_000,
+        callbacks,
+      })
+      : await callOpenAI(key, sysPrompt, prompt, callbacks);
+    callbacks?.onTrace?.('parsing', 'Validating 3D blueprint JSON…', { engine, model });
     const parsed = extractJson(rawText);
     if (style === 'voxel') {
       const vox = sanitizeVoxelModel(parsed);
@@ -399,16 +731,26 @@ export async function generateWithAi(prompt: string, style: 'blueprint' | 'voxel
     try {
       const r = await tryProvider('gemini', settings.geminiApiKey);
       if (r) return r;
+      fallbackNote = 'Gemini returned an empty or invalid blueprint — used built-in Smart Composer.';
+      callbacks?.onTrace?.('fallback', fallbackNote, { engine: 'offline' });
     } catch (e) {
+      if (callbacks?.signal?.aborted || isAbortError(e)) throw makeAbortError();
       fallbackNote = `Gemini was unavailable (${e instanceof Error ? e.message : 'error'}) — used built-in Smart Composer.`;
+      callbacks?.onTrace?.('fallback', fallbackNote, { engine: 'offline' });
     }
   } else if (settings.openaiApiKey) {
     try {
       const r = await tryProvider('openai', settings.openaiApiKey);
       if (r) return r;
+      fallbackNote = 'OpenAI returned an empty or invalid blueprint — used built-in Smart Composer.';
+      callbacks?.onTrace?.('fallback', fallbackNote, { engine: 'offline' });
     } catch (e) {
+      if (callbacks?.signal?.aborted || isAbortError(e)) throw makeAbortError();
       fallbackNote = `OpenAI was unavailable (${e instanceof Error ? e.message : 'error'}) — used built-in Smart Composer.`;
+      callbacks?.onTrace?.('fallback', fallbackNote, { engine: 'offline' });
     }
+  } else {
+    callbacks?.onTrace?.('fallback', 'Using built-in Smart Composer (no cloud AI key configured).', { engine: 'offline' });
   }
 
   if (style === 'voxel') {

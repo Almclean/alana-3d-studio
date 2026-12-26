@@ -1,11 +1,12 @@
-import { useState, type FormEvent } from 'react';
-import { Sparkles, Wand2, Crown, Heart, KeyRound } from 'lucide-react';
-import type { AiGenerateResponse, AppSettingsPublic } from '@shared/types';
-import { api } from '../lib/api';
+import { useEffect, useState, type FormEvent } from 'react';
+import { Sparkles, Wand2, Crown, Heart, KeyRound, Square, ChevronDown } from 'lucide-react';
+import type { AiGenJobStatus, AppSettingsPublic } from '@shared/types';
 
 interface AiMakerPanelProps {
   settings: AppSettingsPublic | null;
-  onResult: (res: AiGenerateResponse) => void;
+  aiJob: AiGenJobStatus | null;
+  onStartJob: (prompt: string, style: 'blueprint' | 'voxel' | 'doodle', useMesh3d?: boolean) => Promise<void>;
+  onCancelJob: () => void;
   onRemix: (suffix: string) => void;
   onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
   currentPrompt: string;
@@ -24,11 +25,57 @@ const PROMPT_CHIPS = [
   'Heart trinket dish',
 ];
 
-export function AiMakerPanel({ settings, onResult, onRemix, onToast, currentPrompt }: AiMakerPanelProps) {
+function formatElapsedSec(ms: number): string {
+  return `${(Math.max(0, ms) / 1000).toFixed(1)}s`;
+}
+
+function getLatestThoughtHeadline(thoughtText: string): string {
+  const cleaned = thoughtText.replace(/\*\*/g, '').replace(/__/g, '').trim();
+  if (!cleaned) return '';
+  const blocks = cleaned.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+  const last = blocks[blocks.length - 1] || '';
+  return last.length > 180 ? `${last.slice(0, 177)}…` : last;
+}
+
+function getPhaseLabel(job: AiGenJobStatus): string {
+  const modelName = job.model || job.engine || 'AI';
+  switch (job.phase) {
+    case 'thinking': return `Thinking with ${modelName}…`;
+    case 'streaming': return `Sculpting 3D blueprint with ${modelName}…`;
+    case 'parsing': return 'Checking geometry & printability…';
+    case 'fallback': return 'Switching to Smart Composer…';
+    case 'done': return 'Finished';
+    case 'error': return 'Error';
+    case 'cancelled': return 'Cancelled';
+    case 'connecting':
+    default: return `Connecting to ${modelName}…`;
+  }
+}
+
+export function AiMakerPanel({
+  settings,
+  aiJob,
+  onStartJob,
+  onCancelJob,
+  onRemix,
+  onToast,
+  currentPrompt,
+}: AiMakerPanelProps) {
   const [prompt, setPrompt] = useState(currentPrompt || 'Cute cat wearing a crown');
   const [style, setStyle] = useState<'blueprint' | 'voxel' | 'doodle'>('blueprint');
-  const [busy, setBusy] = useState(false);
+  const [traceOpen, setTraceOpen] = useState(false);
 
+  useEffect(() => {
+    if (currentPrompt) setPrompt(currentPrompt);
+  }, [currentPrompt]);
+
+  useEffect(() => {
+    if (aiJob && (aiJob.status === 'failed' || Boolean(aiJob.result?.note))) {
+      setTraceOpen(true);
+    }
+  }, [aiJob?.jobId, aiJob?.status, aiJob?.result?.note]);
+
+  const busy = aiJob?.status === 'running';
   const hasCloudLlm = Boolean(settings?.aiKeys.gemini || settings?.aiKeys.openai);
   const hasMesh3d = Boolean(settings?.aiKeys.meshy || settings?.aiKeys.tripo);
   const engineLabel = hasCloudLlm
@@ -41,31 +88,20 @@ export function AiMakerPanel({ settings, onResult, onRemix, onToast, currentProm
       onToast('Type an idea first — like "cute cat wearing a crown"!', 'error');
       return;
     }
-    setBusy(true);
-    try {
-      const res = await api.aiGenerate(clean, targetStyle, useMesh3d);
-      onResult(res);
-      if (res.note) {
-        onToast(res.note, 'info');
-      } else {
-        const title = res.blueprint?.title || res.voxel?.title || res.doodle?.title || clean;
-        const modelSuffix =
-          (res.engine === 'gemini' || res.engine === 'openai') && res.model
-            ? ` with ${res.engine === 'gemini' ? 'Gemini' : 'OpenAI'} (${res.model})`
-            : '';
-        onToast(`Built "${title}"${modelSuffix}!`, 'success');
-      }
-    } catch (e) {
-      onToast(e instanceof Error ? e.message : 'Could not generate model', 'error');
-    } finally {
-      setBusy(false);
-    }
+    await onStartJob(clean, targetStyle, useMesh3d);
   };
 
   const onSubmit = (e: FormEvent) => {
     e.preventDefault();
     void runGenerate(prompt, style, false);
   };
+
+  const thoughtSnippet = aiJob?.thoughtText ? getLatestThoughtHeadline(aiJob.thoughtText) : '';
+  const statusTone = aiJob?.status === 'succeeded'
+    ? (aiJob.result?.note ? 'warn' : 'ok')
+    : aiJob?.status === 'failed'
+      ? 'err'
+      : 'info';
 
   return (
     <section className="card" aria-labelledby="ai-maker-title">
@@ -125,7 +161,7 @@ export function AiMakerPanel({ settings, onResult, onRemix, onToast, currentProm
 
         <button type="submit" className="btn btn-primary" disabled={busy}>
           <Wand2 size={18} aria-hidden="true" />
-          {busy ? 'Creating your 3D model…' : 'Create 3D Model'}
+          {busy ? 'Thinking & Building…' : 'Create 3D Model'}
         </button>
 
         {hasMesh3d && style === 'blueprint' && (
@@ -141,16 +177,90 @@ export function AiMakerPanel({ settings, onResult, onRemix, onToast, currentProm
         )}
       </form>
 
+      {busy && aiJob && (
+        <div className="thinking-card" role="status" aria-live="polite">
+          <div className="thinking-head">
+            <span className="thinking-pulse" aria-hidden="true">
+              <Sparkles size={17} className="thinking-spin" />
+            </span>
+            <div className="thinking-title-wrap">
+              <span className="thinking-title">{getPhaseLabel(aiJob)}</span>
+              <span className="thinking-timer">{formatElapsedSec(aiJob.elapsedMs)} elapsed</span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-soft"
+              style={{ minHeight: 36, padding: '0.3rem 0.65rem', fontSize: '0.82rem' }}
+              onClick={onCancelJob}
+            >
+              <Square size={12} aria-hidden="true" /> Cancel
+            </button>
+          </div>
+
+          <div className="thinking-snippet">
+            {thoughtSnippet || 'Waiting for first response from API…'}
+          </div>
+
+          <div className="thinking-metrics">
+            <span className="badge info">Chunks: {aiJob.chunksReceived}</span>
+            {aiJob.thoughtTokens > 0 && <span className="badge cobalt">Thoughts: {aiJob.thoughtTokens} tok</span>}
+            {aiJob.outputChars > 0 && <span className="badge ok">Blueprint: {aiJob.outputChars} chars</span>}
+          </div>
+        </div>
+      )}
+
+      {aiJob && (
+        <details
+          className="trace-drawer"
+          open={traceOpen}
+          onToggle={(e) => setTraceOpen(e.currentTarget.open)}
+        >
+          <summary>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+              <ChevronDown
+                size={15}
+                aria-hidden="true"
+                style={{ transform: traceOpen ? 'rotate(180deg)' : 'rotate(0deg)', transition: 'transform 140ms ease' }}
+              />
+              API Response Trace
+            </span>
+            <span className={`badge ${statusTone}`}>
+              {aiJob.model || aiJob.engine || aiJob.phase} · {formatElapsedSec(aiJob.elapsedMs)}
+              {aiJob.thoughtTokens + aiJob.outputTokens > 0 ? ` · ${aiJob.thoughtTokens + aiJob.outputTokens} tok` : ''}
+            </span>
+          </summary>
+
+          <div className="trace-body">
+            <div className="trace-log" aria-label="API trace events">
+              {aiJob.trace.map((ev, idx) => (
+                <div key={`${ev.ts}-${idx}`} className="trace-row">
+                  <span className="trace-ts">+{formatElapsedSec(ev.ts)}</span>
+                  <span className={`trace-phase phase-${ev.phase}`}>[{ev.phase}]</span>
+                  <span>{ev.message}</span>
+                </div>
+              ))}
+            </div>
+
+            {aiJob.thoughtText && (
+              <div className="field" style={{ gap: '0.25rem' }}>
+                <span className="stat-label">Model Thoughts</span>
+                <div className="trace-thoughts">{aiJob.thoughtText}</div>
+              </div>
+            )}
+          </div>
+        </details>
+      )}
+
       <div className="field">
         <span className="field-legend">Quick Remix</span>
         <div className="chip-wrap">
-          <button type="button" className="chip teal" onClick={() => onRemix('wearing a crown')}>
+          <button type="button" className="chip teal" disabled={busy} onClick={() => onRemix('wearing a crown')}>
             <Crown size={13} aria-hidden="true" style={{ marginInlineEnd: 4, verticalAlign: -2 }} />+ Add Crown
           </button>
-          <button type="button" className="chip teal" onClick={() => onRemix('with a heart badge')}>
+          <button type="button" className="chip teal" disabled={busy} onClick={() => onRemix('with a heart badge')}>
             <Heart size={13} aria-hidden="true" style={{ marginInlineEnd: 4, verticalAlign: -2 }} />+ Add Heart
           </button>
-          <button type="button" className="chip teal" onClick={() => onRemix('with a keychain loop')}>
+          <button type="button" className="chip teal" disabled={busy} onClick={() => onRemix('with a keychain loop')}>
             <KeyRound size={13} aria-hidden="true" style={{ marginInlineEnd: 4, verticalAlign: -2 }} />+ Keychain Loop
           </button>
         </div>
@@ -166,6 +276,7 @@ export function AiMakerPanel({ settings, onResult, onRemix, onToast, currentProm
               key={idea}
               type="button"
               className="chip"
+              disabled={busy}
               onClick={() => {
                 setPrompt(idea);
                 void runGenerate(idea, style, false);
