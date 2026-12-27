@@ -1,6 +1,9 @@
+import { useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
   Download,
   Flame,
   Home,
@@ -12,6 +15,7 @@ import {
   Send,
   Snowflake,
   Square,
+  X,
 } from 'lucide-react';
 import {
   MATERIALS,
@@ -42,6 +46,8 @@ interface PrintPanelProps {
   onExportStl: () => void;
   onSaveLibrary: () => void;
   printerStatus: PrinterStatus | null;
+  printerError?: string | null;
+  onClearPrinterError?: () => void;
   onPrinterCommand: (cmd: 'pause' | 'resume' | 'cancel' | 'home' | 'preheat' | 'cooldown') => void;
   onRequestStopPrint: () => void;
 }
@@ -60,9 +66,21 @@ export function PrintPanel({
   onExportStl,
   onSaveLibrary,
   printerStatus,
+  printerError,
+  onClearPrinterError,
   onPrinterCommand,
   onRequestStopPrint,
 }: PrintPanelProps) {
+  const [copiedError, setCopiedError] = useState(false);
+
+  const handleCopyError = () => {
+    if (!printerError) return;
+    void navigator.clipboard?.writeText(printerError).then(() => {
+      setCopiedError(true);
+      window.setTimeout(() => setCopiedError(false), 1800);
+    }).catch(() => {});
+  };
+
   const estSeconds = sliceResult?.estimatedSeconds ?? Math.max(420, Math.round((stats?.volumeCm3 ?? 8) * 140 + 180));
   const estGrams = sliceResult?.filamentGrams ?? Number(((stats?.volumeCm3 ?? 8) * 0.62 * MATERIALS[settings.material].densityGcm3).toFixed(1));
   const estMeters = sliceResult ? (sliceResult.filamentMm / 1000).toFixed(2) : ((estGrams / 3.0)).toFixed(2);
@@ -251,6 +269,31 @@ export function PrintPanel({
         )}
 
         <p className="field-hint">{printerStatus?.message || 'Connecting to printer bridge…'}</p>
+
+        {printerError && (
+          <div className="printer-error-box" role="alert">
+            <div className="printer-error-head">
+              <span>Upload / Printer Error</span>
+              <div className="printer-error-actions">
+                <button type="button" className="printer-error-btn" onClick={handleCopyError}>
+                  {copiedError ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+                  {copiedError ? 'Copied' : 'Copy'}
+                </button>
+                {onClearPrinterError && (
+                  <button
+                    type="button"
+                    className="printer-error-btn"
+                    aria-label="Dismiss printer error"
+                    onClick={onClearPrinterError}
+                  >
+                    <X size={12} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            </div>
+            <p className="printer-error-text">{printerError}</p>
+          </div>
+        )}
 
         {isBusyPrinting ? (
           <div className="btn-grid-2">

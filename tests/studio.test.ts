@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import test from 'node:test';
 import * as THREE from '../server/node_modules/three/build/three.module.js';
@@ -20,6 +21,7 @@ import {
 import { composeOfflineBlueprint, composeOfflineDoodle, composeOfflineVoxel } from '../server/dist/server/src/ai/offlineComposer.js';
 import { DATA_DIR, REPO_ROOT, loadSettings, saveSettings } from '../server/dist/server/src/config/settingsStore.js';
 import { sanitizeTinaFilename } from '../server/dist/server/src/config/tina2PlusProfile.js';
+import { getWifiPrinterStatus, uploadGcodeToWifiPrinter } from '../server/dist/server/src/printer/tinaWifiClient.js';
 import { sliceWithBuiltin } from '../server/dist/server/src/slicer/builtinSlicer.js';
 import { inspectSampleGcode, parseGcodeToPreview } from '../server/dist/server/src/slicer/gcodeAnalyzer.js';
 import { computeMeshStats, parseModelBuffer, transformMesh } from '../server/dist/server/src/slicer/stlParser.js';
@@ -653,3 +655,126 @@ test('built-in slicer slices 25-part Surfer Unicorn quickly with and without sup
   assert.ok(withSup.gcode.includes(';TYPE:SUPPORT'), 'Expected ;TYPE:SUPPORT in G-code');
   assert.ok(withSup.preview.layers.some((l) => l.support.length > 0), 'Expected support segments in preview');
 });
+
+test('sanitizeTinaFilename strips .stl and .obj extensions before building .gcode name', () => {
+  assert.equal(sanitizeTinaFilename('test_cube.stl'), 'test_cube.gcode');
+  assert.equal(sanitizeTinaFilename('My Model.OBJ'), 'my_model.gcode');
+  assert.equal(sanitizeTinaFilename('unicorn.GCO'), 'unicorn.gcode');
+});
+
+test('uploadGcodeToWifiPrinter sends Wiibuilder Title-Case headers, explicit Content-Length, no chunked encoding, and tolerates post-2xx close', async () => {
+  let rawRequest = '';
+  let statusHitsDuringUpload = 0;
+  let uploadResultPromise: Promise<{ ok: boolean; message: string }> | null = null;
+  let sawUploadStarted: (() => void) | null = null;
+  const uploadStarted = new Promise<void>((resolve) => { sawUploadStarted = resolve; });
+
+  const srv = net.createServer((sock) => {
+    let data = Buffer.alloc(0);
+    let headersParsed = false;
+    let expectedTotal = 0;
+    let isStatusPoll = false;
+
+    sock.on('data', (chunk) => {
+      data = Buffer.concat([data, chunk]);
+      const text = data.toString('latin1');
+      if (!headersParsed) {
+        const sep = text.indexOf('\r\n\r\n');
+        if (sep === -1) return;
+        headersParsed = true;
+        const head = text.slice(0, sep);
+        if (head.startsWith('GET /api/printer ')) {
+          isStatusPoll = true;
+          statusHitsDuringUpload += 1;
+          sock.end('HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}');
+          return;
+        }
+        rawRequest = head;
+        const clMatch = head.match(/^Content-Length:\s*(\d+)\r?$/im);
+        const bodyLen = clMatch ? Number(clMatch[1]) : 0;
+        expectedTotal = sep + 4 + bodyLen;
+        sawUploadStarted?.();
+      }
+      if (!isStatusPoll && data.length >= expectedTotal) {
+        rawRequest = data.toString('utf8');
+        // Delay briefly so concurrent status poll check runs while upload is active
+        setTimeout(() => {
+          const respBody = '{"done":"true"}';
+          sock.write(
+            'HTTP/1.1 201 CREATED\r\n' +
+            'Content-Type: application/json;charset=utf-8\r\n' +
+            `Content-Length: ${Buffer.byteLength(respBody)}\r\n\r\n` +
+            respBody,
+          );
+          sock.destroy();
+        }, 40);
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+  const addr = srv.address();
+  assert.ok(addr && typeof addr !== 'string');
+
+  try {
+    const gcode = Buffer.from(';FLAVOR:Marlin\nG28\nG1 X10 Y10 F1200\n', 'utf8');
+    uploadResultPromise = uploadGcodeToWifiPrinter('127.0.0.1', addr.port, undefined, 'cube.gcode', gcode, true);
+    await uploadStarted;
+
+    const midUploadStatus = await getWifiPrinterStatus('127.0.0.1', addr.port);
+    assert.equal(statusHitsDuringUpload, 0, 'Expected status poll to skip opening sockets during active upload');
+    assert.equal(midUploadStatus.message, 'Uploading G-code to Tina 2 Plus v3…');
+
+    const res = await uploadResultPromise;
+    assert.equal(res.ok, true);
+    assert.ok(res.message.includes('cube.gcode'));
+
+    const headerPart = rawRequest.split('\r\n\r\n')[0];
+    assert.ok(headerPart.startsWith('POST /api/files/local HTTP/1.1\r\n'), headerPart);
+    assert.ok(headerPart.includes(`\r\nHost: 127.0.0.1:${addr.port}\r\n`), headerPart);
+    assert.ok(headerPart.includes('\r\nX-Api-Key: 097EBEDA13A1402BB2D07505874E6414\r\n'), headerPart);
+    assert.match(headerPart, /\r\nContent-Type: multipart\/form-data; boundary=----WebKitFormBoundary[0-9a-f]+\r\n/);
+    assert.match(headerPart, /\r\nContent-Length: \d+\r\n/);
+    assert.ok(headerPart.includes('\r\nConnection: close'), headerPart);
+    assert.ok(!/transfer-encoding:\s*chunked/i.test(headerPart), `Unexpected chunked encoding:\n${headerPart}`);
+
+    assert.ok(rawRequest.includes('Content-Disposition: form-data; name="file"; filename="cube.gcode"'));
+    assert.ok(rawRequest.includes('Content-Type: application/octet-stream'));
+    assert.ok(rawRequest.includes(';FLAVOR:Marlin\nG28\nG1 X10 Y10 F1200\n'));
+    assert.ok(rawRequest.includes('name="select"\r\n\r\ntrue'));
+    assert.ok(rawRequest.includes('name="print"\r\n\r\ntrue'));
+  } finally {
+    srv.close();
+  }
+});
+
+test('uploadGcodeToWifiPrinter surfaces HTTP 409 status, body, and hint on failure', async () => {
+  const srv = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      const body = '{"error":"SD card busy"}';
+      res.writeHead(409, 'Conflict', { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+      res.end(body);
+    });
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+  const addr = srv.address();
+  assert.ok(addr && typeof addr !== 'string');
+
+  try {
+    await assert.rejects(
+      () => uploadGcodeToWifiPrinter('127.0.0.1', addr.port, 'CUSTOM_KEY', 'benchy.gcode', Buffer.from('G28\n'), true),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.ok(msg.includes('HTTP 409 Conflict'), msg);
+        assert.ok(msg.includes('SD card busy'), msg);
+        assert.ok(msg.includes('main LCD screen'), msg);
+        return true;
+      },
+    );
+  } finally {
+    srv.close();
+  }
+});
+

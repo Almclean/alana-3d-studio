@@ -88,6 +88,8 @@ export function App() {
   const [viewMode, setViewMode] = useState<'solid' | 'layers'>('solid');
   const [slicing, setSlicing] = useState(false);
   const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
+  const [printerError, setPrinterError] = useState<string | null>(null);
 
   const [appSettings, setAppSettings] = useState<AppSettingsPublic | null>(null);
   const [libraryItems, setLibraryItems] = useState<LibraryItem[]>([]);
@@ -111,9 +113,10 @@ export function App() {
   const pushToast = useCallback((message: string, tone: 'info' | 'success' | 'error' = 'info') => {
     const id = toastIdRef.current++;
     setToasts((prev) => [...prev.slice(-2), { id, message, tone }]);
+    const timeoutMs = tone === 'error' ? 9000 : 4200;
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4200);
+    }, timeoutMs);
   }, []);
 
   const replaceGeometry = useCallback((nextGeo: THREE.BufferGeometry, scaleForStats = sliceSettings.scale) => {
@@ -170,9 +173,10 @@ export function App() {
     void api.getPrinterStatus().then(setPrinterStatus).catch(() => {});
   }, []);
 
-  // Poll printer status cleanly every 2.5s
+  // Poll printer status cleanly every 2.5s (paused while uploading G-code)
   useEffect(() => {
     const id = window.setInterval(() => {
+      if (sendingRef.current) return;
       void api.getPrinterStatus().then(setPrinterStatus).catch(() => {});
     }, 2500);
     return () => window.clearInterval(id);
@@ -397,14 +401,20 @@ export function App() {
   const handleSliceAndSend = async () => {
     const sliced = sliceResult ?? await handleSlice();
     if (!sliced) return;
+    setPrinterError(null);
+    sendingRef.current = true;
     setSending(true);
     try {
       const res = await api.sendToPrinter(sliced.jobId, true, sliceSettings.nozzleTemp, sliceSettings.bedTemp);
       setPrinterStatus(res.status);
+      setPrinterError(null);
       pushToast(res.message, 'success');
     } catch (e) {
-      pushToast(e instanceof Error ? e.message : 'Could not send to printer', 'error');
+      const msg = e instanceof Error ? e.message : 'Could not send to printer';
+      setPrinterError(msg);
+      pushToast(msg, 'error');
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   };
@@ -491,11 +501,14 @@ export function App() {
   };
 
   const handlePrinterCmd = async (cmd: 'pause' | 'resume' | 'cancel' | 'home' | 'preheat' | 'cooldown') => {
+    setPrinterError(null);
     try {
       const r = await api.sendPrinterCommand(cmd);
       setPrinterStatus(r.status);
     } catch (e) {
-      pushToast(e instanceof Error ? e.message : 'Printer command failed', 'error');
+      const msg = e instanceof Error ? e.message : 'Printer command failed';
+      setPrinterError(msg);
+      pushToast(msg, 'error');
     }
   };
 
@@ -651,6 +664,8 @@ export function App() {
           onExportStl={handleExportStl}
           onSaveLibrary={() => void handleSaveLibrary()}
           printerStatus={printerStatus}
+          printerError={printerError}
+          onClearPrinterError={() => setPrinterError(null)}
           onPrinterCommand={(cmd) => void handlePrinterCmd(cmd)}
           onRequestStopPrint={() => setConfirmStopOpen(true)}
         />
@@ -662,6 +677,7 @@ export function App() {
         settings={appSettings}
         onSaved={(next) => {
           setAppSettings(next);
+          setPrinterError(null);
           void api.getPrinterStatus().then(setPrinterStatus);
         }}
         onToast={pushToast}

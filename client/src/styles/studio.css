@@ -617,3 +617,61 @@
     animation: none;
   }
 }
+
+.printer-error-box {
+  background: var(--danger-soft);
+  border: 1.5px solid var(--danger);
+  border-radius: var(--radius-md);
+  padding: 0.65rem 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  color: var(--danger);
+}
+
+.printer-error-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  font-size: 0.82rem;
+  font-weight: 800;
+}
+
+.printer-error-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.printer-error-btn {
+  appearance: none;
+  border: 1px solid rgba(185, 28, 28, 0.32);
+  background: rgba(255, 255, 255, 0.85);
+  color: var(--danger);
+  border-radius: 8px;
+  padding: 0.2rem 0.45rem;
+  font-family: var(--font-body);
+  font-size: 0.74rem;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  cursor: pointer;
+}
+
+.printer-error-btn:hover {
+  background: #fff;
+}
+
+.printer-error-text {
+  margin: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.74rem;
+  line-height: 1.4;
+  color: #7f1d1d;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+

@@ -4,7 +4,7 @@ import { MATERIALS } from '../../../shared/presets.js';
 export function sanitizeTinaFilename(rawName: string): string {
   const base = (rawName || 'alana_print')
     .toLowerCase()
-    .replace(/\.gcode$/i, '')
+    .replace(/\.(stl|obj|gcode|gco)$/i, '')
     .replace(/[^a-z0-9_-]+/g, '_')
     .replace(/_+/g, '_')
     .replace(/^_+|_+$/g, '');

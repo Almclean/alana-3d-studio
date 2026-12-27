@@ -381,7 +381,9 @@ export function createApiRouter(getPort: () => number): Router {
       const status = await getWifiPrinterStatus(s.printerHost, s.printerPort, s.printerApiKey);
       res.json({ ...result, mode: 'wifi', status });
     } catch (e) {
-      res.status(502).json({ error: e instanceof Error ? e.message : 'Failed to send print to Tina 2 Plus' });
+      const msg = e instanceof Error ? e.message : 'Failed to send print to Tina 2 Plus';
+      console.error('[api/printer/send]', msg);
+      res.status(502).json({ error: msg });
     }
   });
 
