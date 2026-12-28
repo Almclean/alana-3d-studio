@@ -95,3 +95,7 @@ The built-in Clipper2 slicer works out of the box with zero extra installs. If y
 ```bash
 npm test
 ```
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
