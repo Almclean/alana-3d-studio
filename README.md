@@ -4,6 +4,8 @@ A joyful, kid-friendly, iPad-ready **3D model creator, AI idea maker, FDM slicer
 
 Replace the frustrating stock app with a fast, sunlit home studio that runs right on your Mac, Windows PC, or Raspberry Pi!
 
+![Alana's 3D Studio — AI Idea Maker & 3D Viewport](docs/screenshots/studio-ai-maker.png)
+
 ## What Alana Can Do
 
 - **AI Idea Maker** — type *"cute cat wearing a crown"*, *"keychain that says 'ALANA'"*, *"fairy-tale castle"*, or *"magic unicorn"* to instantly build a printable 3D model, voxel sculpture, or doodle! Works **zero-key out of the box** via the built-in Smart Composer, and automatically upgrades when you add optional Gemini, OpenAI, Meshy, or Tripo API keys in Settings.
@@ -19,6 +21,18 @@ Replace the frustrating stock app with a fast, sunlit home studio that runs righ
   - **Overhang check** & optional **Supports / Extra Grip Brim**
   - Interactive **3D Layer Preview** with color-coded walls, infill, brim, supports, and an animated **Play Build** slider!
 - **One-Click Wi-Fi Printing + TF Card Fallback** — sends sliced `.gcode` straight to your Tina 2 Plus v3 over home Wi-Fi (or downloads firmware-safe `<= 20 char` `.gcode` files for the microSD/TF card).
+
+## Screenshots
+
+| Built-in Slicer & 3D Layer Preview | Nameplate & Keychain Maker |
+| :---: | :---: |
+| ![Built-in Slicer & 3D Layer Preview](docs/screenshots/layer-preview.png) | ![Nameplate & Keychain Maker](docs/screenshots/creator-nameplate.png) |
+| Color-coded walls, infill, brim, supports, and an animated layer scrubber. | Custom text, plate shapes, side charms, and keychain ring loops. |
+
+| 3D Voxel Block Builder | Doodle-to-3D Pad |
+| :---: | :---: |
+| ![3D Voxel Block Builder](docs/screenshots/creator-voxel.png) | ![Doodle-to-3D Pad](docs/screenshots/creator-doodle.png) |
+| Tap straight on the build plate or blocks with Mirror-X symmetry and templates. | Draw or stamp a doodle and extrude it into a relief plaque, charm, or cutter. |
 
 ## Quick Start at Home (2 Steps)
 
