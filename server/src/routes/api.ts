@@ -33,7 +33,10 @@ import { computeMeshStats, meshToBinaryStl, parseModelBuffer, transformMesh } fr
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 40 * 1024 * 1024 } });
 
-export function createApiRouter(getPort: () => number): Router {
+export function createApiRouter(
+  getPort: () => number,
+  getBoundHosts?: () => ReadonlySet<string> | undefined,
+): Router {
   const router = Router();
 
   router.get('/health', (_req, res) => {
@@ -44,7 +47,7 @@ export function createApiRouter(getPort: () => number): Router {
   router.get('/network/info', async (_req, res) => {
     try {
       const port = getPort();
-      const urls = getLanUrls(port);
+      const urls = getLanUrls(port, getBoundHosts?.());
       const primaryUrl = urls[0];
       const qrDataUrl = await QRCode.toDataURL(primaryUrl, {
         width: 240,

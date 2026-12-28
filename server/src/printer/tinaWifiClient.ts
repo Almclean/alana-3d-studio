@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import type { DiscoveredPrinter, PrinterStateText, PrinterStatus } from '../../../shared/types.js';
 
@@ -73,7 +74,7 @@ function formatNetworkError(err: unknown, target: string): string {
   return `Network error talking to ${target}: ${detail}`;
 }
 
-function espHttpRequest(opts: {
+export function espHttpRequest(opts: {
   hostname: string;
   port: number;
   path: string;
@@ -81,8 +82,9 @@ function espHttpRequest(opts: {
   headers?: Record<string, string>;
   body?: Buffer;
   timeoutMs?: number;
+  hardDeadline?: boolean;
 }): Promise<EspHttpResponse> {
-  const { hostname, port, path, method = 'GET', body, timeoutMs = 5000 } = opts;
+  const { hostname, port, path, method = 'GET', body, timeoutMs = 5000, hardDeadline = false } = opts;
   const target = `http://${hostHeaderValue(hostname, port)}${path}`;
 
   const headers: Record<string, string> = {
@@ -101,10 +103,20 @@ function espHttpRequest(opts: {
     let receivedStatusMessage = '';
     let receivedHeaders: http.IncomingHttpHeaders = {};
     const chunks: Buffer[] = [];
+    let activeRes: http.IncomingMessage | null = null;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const clearDeadline = () => {
+      if (deadlineTimer !== undefined) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = undefined;
+      }
+    };
 
     const finishOk = (statusCode: number, statusMessage: string, resHeaders: http.IncomingHttpHeaders) => {
       if (settled) return;
       settled = true;
+      clearDeadline();
       const bodyStr = Buffer.concat(chunks).toString('utf8');
       resolve({
         statusCode,
@@ -118,6 +130,7 @@ function espHttpRequest(opts: {
     const finishErr = (err: unknown) => {
       if (settled) return;
       settled = true;
+      clearDeadline();
       reject(new Error(formatNetworkError(err, target)));
     };
 
@@ -132,6 +145,7 @@ function espHttpRequest(opts: {
         insecureHTTPParser: true,
       },
       (res) => {
+        activeRes = res;
         headersReceived = true;
         receivedStatus = res.statusCode ?? 0;
         receivedStatusMessage = res.statusMessage ?? '';
@@ -162,11 +176,21 @@ function espHttpRequest(opts: {
       },
     );
 
-    req.setTimeout(timeoutMs, () => {
-      const err = new Error(`Timed out after ${timeoutMs}ms`) as Error & { code?: string };
-      err.code = 'ETIMEDOUT';
-      req.destroy(err);
-    });
+    if (hardDeadline) {
+      deadlineTimer = setTimeout(() => {
+        const err = new Error(`Timed out after ${timeoutMs}ms`) as Error & { code?: string };
+        err.code = 'ETIMEDOUT';
+        finishErr(err);
+        activeRes?.destroy();
+        req.destroy(err);
+      }, timeoutMs);
+    } else {
+      req.setTimeout(timeoutMs, () => {
+        const err = new Error(`Timed out after ${timeoutMs}ms`) as Error & { code?: string };
+        err.code = 'ETIMEDOUT';
+        req.destroy(err);
+      });
+    }
 
     req.on('error', (err: Error & { code?: string }) => {
       if (headersReceived && receivedStatus >= 200 && receivedStatus < 300 && err.code === 'ECONNRESET') {
@@ -573,25 +597,124 @@ export async function sendWifiTemps(host: string, port: number, apiKey: string |
   }).catch(() => null);
 }
 
-function getLocalSubnets(): string[] {
+// Only real home-LAN interfaces: private RFC1918 ranges, never Tailscale/CGNAT (100.64.0.0/10),
+// Docker, bridges or VPN links. PRINTER_SUBNETS (e.g. "192.168.4" or "192.168.4.0/22") overrides the scan list.
+const SKIP_IFACE = /^(tailscale|docker|br-|veth|virbr|l4tbr|wg|zt|tun|tap)/i;
+const MAX_AUTO_SUBNETS = 2;
+const MAX_OVERRIDE_SUBNETS = 4;
+
+function isRfc1918Prefix(a: number, b: number): boolean {
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
+function parseOctet(token: string): number | null {
+  if (!/^(?:0|[1-9]\d{0,2})$/.test(token)) return null;
+  const n = Number(token);
+  return n >= 0 && n <= 255 ? n : null;
+}
+
+export function isLanAddress(ifaceName: string, address: string): boolean {
+  if (SKIP_IFACE.test(ifaceName)) return false;
+  if (!net.isIPv4(address)) return false;
+  const [a, b] = address.split('.').map(Number);
+  return isRfc1918Prefix(a, b);
+}
+
+export function parsePrinterSubnets(raw: string): string[] {
+  const tokens = raw.split(',').map((x) => x.trim()).filter(Boolean);
+  if (tokens.length === 0) {
+    console.warn('[tina-wifi] PRINTER_SUBNETS is set but contains no entries; skipping printer discovery.');
+    return [];
+  }
+
+  const subnets = new Set<string>();
+  for (const entry of tokens) {
+    const cidrMatch = entry.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/);
+    if (cidrMatch) {
+      const a = parseOctet(cidrMatch[1]);
+      const b = parseOctet(cidrMatch[2]);
+      const c = parseOctet(cidrMatch[3]);
+      const d = parseOctet(cidrMatch[4]);
+      const prefix = /^(?:22|23|24)$/.test(cidrMatch[5]) ? Number(cidrMatch[5]) : null;
+      if (a === null || b === null || c === null || d === null || prefix === null) {
+        console.warn(`[tina-wifi] Ignoring invalid PRINTER_SUBNETS entry "${entry}" (expected RFC1918 a.b.c or aligned /22-/24 CIDR).`);
+        continue;
+      }
+      const count = 1 << (24 - prefix);
+      if (d !== 0 || c % count !== 0) {
+        console.warn(`[tina-wifi] Ignoring unaligned CIDR in PRINTER_SUBNETS: "${entry}".`);
+        continue;
+      }
+      if (!isRfc1918Prefix(a, b)) {
+        console.warn(`[tina-wifi] Ignoring non-RFC1918 PRINTER_SUBNETS entry "${entry}".`);
+        continue;
+      }
+      for (let offset = 0; offset < count; offset += 1) {
+        subnets.add(`${a}.${b}.${c + offset}`);
+      }
+      continue;
+    }
+
+    const prefixMatch = entry.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:\.(?:\*)?)?$/);
+    if (prefixMatch) {
+      const a = parseOctet(prefixMatch[1]);
+      const b = parseOctet(prefixMatch[2]);
+      const c = parseOctet(prefixMatch[3]);
+      if (a === null || b === null || c === null) {
+        console.warn(`[tina-wifi] Ignoring invalid PRINTER_SUBNETS entry "${entry}".`);
+        continue;
+      }
+      if (!isRfc1918Prefix(a, b)) {
+        console.warn(`[tina-wifi] Ignoring non-RFC1918 PRINTER_SUBNETS entry "${entry}".`);
+        continue;
+      }
+      subnets.add(`${a}.${b}.${c}`);
+      continue;
+    }
+
+    console.warn(`[tina-wifi] Ignoring invalid PRINTER_SUBNETS entry "${entry}".`);
+  }
+
+  const unique = [...subnets];
+  if (unique.length === 0) {
+    console.warn('[tina-wifi] PRINTER_SUBNETS had no valid RFC1918 entries; skipping printer discovery.');
+    return [];
+  }
+  if (unique.length > MAX_OVERRIDE_SUBNETS) {
+    console.warn(
+      `[tina-wifi] PRINTER_SUBNETS expanded to ${unique.length} /24 subnets; keeping first ${MAX_OVERRIDE_SUBNETS} and dropping ${unique.length - MAX_OVERRIDE_SUBNETS}.`,
+    );
+    return unique.slice(0, MAX_OVERRIDE_SUBNETS);
+  }
+  return unique;
+}
+
+export function getLocalSubnets(): string[] {
+  const rawOverride = process.env.PRINTER_SUBNETS;
+  if (rawOverride !== undefined && rawOverride !== '') {
+    return parsePrinterSubnets(rawOverride);
+  }
   const subnets = new Set<string>();
   const ifaces = os.networkInterfaces();
-  for (const list of Object.values(ifaces)) {
+  for (const [name, list] of Object.entries(ifaces)) {
     for (const info of list ?? []) {
-      if (info.family === 'IPv4' && !info.internal) {
+      if (info.family === 'IPv4' && !info.internal && isLanAddress(name, info.address)) {
         const parts = info.address.split('.');
         if (parts.length === 4) subnets.add(`${parts[0]}.${parts[1]}.${parts[2]}`);
       }
     }
   }
-  return [...subnets];
+  return [...subnets].slice(0, MAX_AUTO_SUBNETS);
 }
 
 export async function discoverPrinters(): Promise<DiscoveredPrinter[]> {
   const subnets = getLocalSubnets();
   const found: DiscoveredPrinter[] = [];
   const candidates: Array<{ host: string; port: number }> = [];
-  for (const subnet of subnets.slice(0, 2)) {
+  for (const subnet of subnets) {
     for (let i = 1; i <= 254; i++) {
       candidates.push({ host: `${subnet}.${i}`, port: 80 });
     }
@@ -608,6 +731,7 @@ export async function discoverPrinters(): Promise<DiscoveredPrinter[]> {
             port,
             path: '/api/version',
             timeoutMs: 450,
+            hardDeadline: true,
           });
           if (!res.ok) return;
           const ct = String(res.headers['content-type'] || '');
@@ -629,12 +753,18 @@ export async function discoverPrinters(): Promise<DiscoveredPrinter[]> {
   return found;
 }
 
-export function getLanUrls(port: number): string[] {
+export function getLanUrls(port: number, boundHosts?: ReadonlySet<string>): string[] {
+  const isWildcard = !boundHosts || boundHosts.has('0.0.0.0') || boundHosts.has('::');
   const urls: string[] = [];
   const ifaces = os.networkInterfaces();
-  for (const list of Object.values(ifaces)) {
+  for (const [name, list] of Object.entries(ifaces)) {
     for (const info of list ?? []) {
-      if (info.family === 'IPv4' && !info.internal) {
+      if (
+        info.family === 'IPv4' &&
+        !info.internal &&
+        isLanAddress(name, info.address) &&
+        (isWildcard || boundHosts.has(info.address))
+      ) {
         urls.push(`http://${info.address}:${port}`);
       }
     }

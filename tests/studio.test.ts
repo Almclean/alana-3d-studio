@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import * as THREE from '../server/node_modules/three/build/three.module.js';
@@ -21,11 +23,19 @@ import {
 import { composeOfflineBlueprint, composeOfflineDoodle, composeOfflineVoxel } from '../server/dist/server/src/ai/offlineComposer.js';
 import { DATA_DIR, REPO_ROOT, loadSettings, saveSettings } from '../server/dist/server/src/config/settingsStore.js';
 import { sanitizeTinaFilename } from '../server/dist/server/src/config/tina2PlusProfile.js';
-import { getWifiPrinterStatus, uploadGcodeToWifiPrinter } from '../server/dist/server/src/printer/tinaWifiClient.js';
+import {
+  espHttpRequest,
+  getLanUrls,
+  getLocalSubnets,
+  getWifiPrinterStatus,
+  isLanAddress,
+  parsePrinterSubnets,
+  uploadGcodeToWifiPrinter,
+} from '../server/dist/server/src/printer/tinaWifiClient.js';
 import { sliceWithBuiltin } from '../server/dist/server/src/slicer/builtinSlicer.js';
 import { inspectSampleGcode, parseGcodeToPreview } from '../server/dist/server/src/slicer/gcodeAnalyzer.js';
 import { computeMeshStats, parseModelBuffer, transformMesh } from '../server/dist/server/src/slicer/stlParser.js';
-import { createApp } from '../server/dist/server/src/index.js';
+import { bindHosts, createApp, parseHosts } from '../server/dist/server/src/index.js';
 
 function makeCubeStl(size = 20): Buffer {
   const geo = new THREE.BoxGeometry(size, size, size);
@@ -774,6 +784,214 @@ test('uploadGcodeToWifiPrinter surfaces HTTP 409 status, body, and hint on failu
       },
     );
   } finally {
+    srv.close();
+  }
+});
+
+test('isLanAddress enforces strict IPv4, RFC1918 ranges, and skips virtual/VPN interfaces', () => {
+  assert.equal(isLanAddress('enP2p1s0', '192.168.4.25'), true);
+  assert.equal(isLanAddress('wlP1p1s0', '192.168.4.120'), true);
+  assert.equal(isLanAddress('eth0', '10.0.0.5'), true);
+  assert.equal(isLanAddress('eth0', '172.16.0.1'), true);
+  assert.equal(isLanAddress('eth0', '172.31.255.254'), true);
+
+  // Blocked interfaces and non-RFC1918 ranges
+  assert.equal(isLanAddress('tailscale0', '100.119.214.44'), false);
+  assert.equal(isLanAddress('eth0', '100.64.0.1'), false);
+  assert.equal(isLanAddress('l4tbr0', '192.168.55.1'), false);
+  assert.equal(isLanAddress('docker0', '172.17.0.1'), false);
+  assert.equal(isLanAddress('eth0', '172.15.0.1'), false);
+  assert.equal(isLanAddress('eth0', '172.32.0.1'), false);
+  assert.equal(isLanAddress('eth0', '8.8.8.8'), false);
+
+  // Strict IPv4 validation
+  assert.equal(isLanAddress('eth0', '10'), false);
+  assert.equal(isLanAddress('eth0', '192.168'), false);
+  assert.equal(isLanAddress('eth0', '192.168.1.999'), false);
+  assert.equal(isLanAddress('eth0', '10.0.0.1.2'), false);
+  assert.equal(isLanAddress('eth0', '192.168.04.1'), false);
+  assert.equal(isLanAddress('eth0', 'fe80::1'), false);
+  assert.equal(isLanAddress('eth0', '::ffff:192.168.4.25'), false);
+});
+
+test('parsePrinterSubnets and getLocalSubnets validate, normalize, expand /22-/24, deduplicate, and never fall back on invalid override', () => {
+  assert.deepEqual(
+    parsePrinterSubnets('192.168.4, 192.168.4., 192.168.4.*, 192.168.4.0/24'),
+    ['192.168.4'],
+  );
+  assert.deepEqual(
+    parsePrinterSubnets('192.168.4.0/22'),
+    ['192.168.4', '192.168.5', '192.168.6', '192.168.7'],
+  );
+  assert.deepEqual(
+    parsePrinterSubnets('10.0.2.0/23, 172.16.0.*'),
+    ['10.0.2', '10.0.3', '172.16.0'],
+  );
+
+  // Cap at 4 unique /24 subnets for explicit overrides
+  assert.deepEqual(
+    parsePrinterSubnets('192.168.1,192.168.2,192.168.3,192.168.4,192.168.5'),
+    ['192.168.1', '192.168.2', '192.168.3', '192.168.4'],
+  );
+
+  // Reject Tailscale/CGNAT, public, unaligned CIDRs, out-of-range prefixes, garbage
+  assert.deepEqual(
+    parsePrinterSubnets('100.64.0.0/24, 100.119.214, 8.8.8, 192.168.4.25/22, 192.168.5.0/22, 192.168.5.0/23, 192.168.4.1/24, 192.168.0.0/21, 192.168.4.0/25, bogus'),
+    [],
+  );
+
+  // Invalid override must scan nothing rather than falling back to auto-discovery
+  const prev = process.env.PRINTER_SUBNETS;
+  try {
+    process.env.PRINTER_SUBNETS = '100.64.0.0/24,not-a-subnet';
+    assert.deepEqual(getLocalSubnets(), []);
+    process.env.PRINTER_SUBNETS = '   ';
+    assert.deepEqual(getLocalSubnets(), []);
+  } finally {
+    if (prev === undefined) delete process.env.PRINTER_SUBNETS;
+    else process.env.PRINTER_SUBNETS = prev;
+  }
+});
+
+test('parseHosts rejects empty/whitespace/comma-only HOST and deduplicates valid hosts', () => {
+  assert.deepEqual(parseHosts(undefined), ['0.0.0.0']);
+  assert.deepEqual(parseHosts('127.0.0.1, 192.168.4.25, 127.0.0.1, 192.168.4.120'), [
+    '127.0.0.1',
+    '192.168.4.25',
+    '192.168.4.120',
+  ]);
+  assert.throws(() => parseHosts(''), /no valid addresses/i);
+  assert.throws(() => parseHosts('   '), /no valid addresses/i);
+  assert.throws(() => parseHosts(',,, ,'), /no valid addresses/i);
+});
+
+test('bindHosts retries EADDRNOTAVAIL, exits if all initial binds fail, and /api/network/info only advertises bound hosts', async () => {
+  // 1) All initial binds fail -> calls onAllInitialFailed
+  let fatalCalls = 0;
+  const app1 = createApp({ value: 0 }, new Set<string>());
+  const makeFakeServer = (shouldFail: boolean, code = 'EADDRNOTAVAIL', port = 4321) => {
+    const emitter = new EventEmitter() as unknown as http.Server;
+    (emitter as unknown as { address: () => { port: number }; close: () => void }).address = () => ({ port });
+    (emitter as unknown as { close: () => void }).close = () => { emitter.emit('close'); };
+    queueMicrotask(() => {
+      if (shouldFail) {
+        const err = new Error(`listen ${code}`) as NodeJS.ErrnoException;
+        err.code = code;
+        emitter.emit('error', err);
+      } else {
+        emitter.emit('listening');
+      }
+    });
+    return emitter;
+  };
+
+  const r1 = bindHosts(app1, { value: 4321 }, ['192.0.2.1', '192.0.2.2'], new Set(), {
+    retryDelayMs: 15,
+    onAllInitialFailed: () => { fatalCalls += 1; },
+    listenFn: (_port, _host, cb) => {
+      const s = makeFakeServer(true);
+      s.once('listening', cb);
+      return s;
+    },
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  r1.closeAll();
+  assert.equal(fatalCalls, 1);
+
+  // 2) Loopback succeeds + LAN host initially EADDRNOTAVAIL -> stays alive, retries, then binds
+  let lanAttempts = 0;
+  let fatalCalls2 = 0;
+  const bound2 = new Set<string>();
+  const portRef2 = { value: 4321 };
+  const app2 = createApp(portRef2, bound2);
+  const r2 = bindHosts(app2, portRef2, ['127.0.0.1', '192.168.4.25'], bound2, {
+    retryDelayMs: 20,
+    onAllInitialFailed: () => { fatalCalls2 += 1; },
+    listenFn: (_port, host, cb) => {
+      const fail = host === '192.168.4.25' && ++lanAttempts < 3;
+      const s = makeFakeServer(fail, 'EADDRNOTAVAIL', 4321);
+      s.once('listening', cb);
+      return s;
+    },
+  });
+  try {
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(fatalCalls2, 0);
+    assert.equal(bound2.has('127.0.0.1'), true);
+    assert.equal(bound2.has('192.168.4.25'), false);
+
+    // Wait for retries to succeed on attempt 3
+    for (let i = 0; i < 20 && !bound2.has('192.168.4.25'); i += 1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(bound2.has('192.168.4.25'), true);
+    assert.equal(lanAttempts, 3);
+  } finally {
+    r2.closeAll();
+  }
+
+  // 3) getLanUrls & /api/network/info filter by boundHosts (preserving wildcard default)
+  const localOnly = new Set<string>(['127.0.0.1']);
+  assert.deepEqual(getLanUrls(3000, localOnly), ['http://localhost:3000']);
+  assert.deepEqual(getLanUrls(3000, new Set(['0.0.0.0'])), getLanUrls(3000));
+
+  const realLanIps = Object.entries(os.networkInterfaces())
+    .flatMap(([name, list]) => (list ?? []).filter((i) => i.family === 'IPv4' && !i.internal && isLanAddress(name, i.address)).map((i) => i.address));
+  if (realLanIps.length > 0) {
+    assert.deepEqual(getLanUrls(3000, new Set(['127.0.0.1', realLanIps[0]])), [`http://${realLanIps[0]}:3000`]);
+  }
+
+  const portRef3 = { value: 0 };
+  const bound3 = new Set<string>(['127.0.0.1']);
+  const srv3 = http.createServer(createApp(portRef3, bound3));
+  await new Promise<void>((resolve) => srv3.listen(0, '127.0.0.1', () => resolve()));
+  const addr3 = srv3.address();
+  assert.ok(addr3 && typeof addr3 !== 'string');
+  portRef3.value = addr3.port;
+  try {
+    const info = await (await fetch(`http://127.0.0.1:${addr3.port}/api/network/info`)).json() as { urls: string[]; primaryUrl: string };
+    assert.deepEqual(info.urls, [`http://localhost:${addr3.port}`]);
+    assert.equal(info.primaryUrl, `http://localhost:${addr3.port}`);
+  } finally {
+    srv3.close();
+  }
+});
+
+test('espHttpRequest hardDeadline enforces wall-clock timeout even when partial 200 data trickles in', async () => {
+  const activeTimers: Array<ReturnType<typeof setInterval>> = [];
+  const sockets: net.Socket[] = [];
+  const srv = net.createServer((sock) => {
+    sockets.push(sock);
+    sock.once('data', () => {
+      sock.write('HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{"api":"0.1"');
+      const iv = setInterval(() => {
+        if (!sock.destroyed) sock.write(' ');
+      }, 30);
+      activeTimers.push(iv);
+    });
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+  const addr = srv.address();
+  assert.ok(addr && typeof addr !== 'string');
+
+  try {
+    const t0 = Date.now();
+    await assert.rejects(
+      () => espHttpRequest({
+        hostname: '127.0.0.1',
+        port: addr.port,
+        path: '/api/version',
+        timeoutMs: 120,
+        hardDeadline: true,
+      }),
+      /timed out/i,
+    );
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed >= 100 && elapsed < 1000, `Expected ~120ms hard timeout, got ${elapsed}ms`);
+  } finally {
+    for (const iv of activeTimers) clearInterval(iv);
+    for (const s of sockets) s.destroy();
     srv.close();
   }
 });
