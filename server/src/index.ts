@@ -1,7 +1,7 @@
 import cors from 'cors';
 import express from 'express';
 import fs from 'node:fs';
-import type http from 'node:http';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { REPO_ROOT } from './config/settingsStore.js';
@@ -69,7 +69,7 @@ export function parseHosts(rawHost: string | undefined): string[] {
 export interface BindHostsOptions {
   retryDelayMs?: number;
   onAllInitialFailed?: () => void;
-  listenFn?: (port: number, host: string, cb: () => void) => http.Server;
+  listenFn?: (port: number, host: string, cb: (err?: Error) => void) => http.Server;
 }
 
 export function bindHosts(
@@ -80,7 +80,6 @@ export function bindHosts(
   opts: BindHostsOptions = {},
 ): { servers: http.Server[]; closeAll: () => void } {
   const retryDelayMs = opts.retryDelayMs ?? 5000;
-  const listenFn = opts.listenFn ?? ((port, host, cb) => app.listen(port, host, cb));
   const servers: http.Server[] = [];
   const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const pendingRetry = new Set<string>();
@@ -91,7 +90,7 @@ export function bindHosts(
   const formatUrlHost = (h: string) => (h.includes(':') && !h.startsWith('[') ? `[${h}]` : h);
 
   const scheduleRetry = (host: string) => {
-    if (closed || retryTimers.has(host)) return;
+    if (closed || retryTimers.has(host) || boundHosts.has(host)) return;
     const timer = setTimeout(() => {
       retryTimers.delete(host);
       attemptListen(host, false);
@@ -101,6 +100,7 @@ export function bindHosts(
   };
 
   const onInitialSettled = () => {
+    if (closed) return;
     initialSettled += 1;
     if (initialSettled !== hosts.length) return;
     if (initialFailed === hosts.length) {
@@ -119,17 +119,26 @@ export function bindHosts(
   const attemptListen = (host: string, isInitial: boolean) => {
     if (closed) return;
     let settled = false;
-    const server = listenFn(portRef.value, host, () => {
+    let bound = false;
+    let server!: http.Server;
+
+    const onListening = () => {
       if (settled) return;
       settled = true;
       if (closed) {
-        server.close();
+        try {
+          server.close();
+          server.closeIdleConnections?.();
+        } catch {}
         return;
       }
+      bound = true;
       servers.push(server);
       boundHosts.add(host);
-      server.on('close', () => {
+      server.once('close', () => {
         boundHosts.delete(host);
+        const idx = servers.indexOf(server);
+        if (idx >= 0) servers.splice(idx, 1);
       });
       const addr = server.address();
       if (addr && typeof addr !== 'string') portRef.value = addr.port;
@@ -139,35 +148,61 @@ export function bindHosts(
       } else {
         console.log(`   iPad / Wi-Fi: ${getLanUrls(portRef.value, boundHosts).join(', ')}`);
       }
-    });
+    };
 
-    server.on('error', (err) => {
+    const onError = (err: unknown) => {
       if (settled) {
-        console.error(`Server error on ${host}:${portRef.value}: ${(err as Error).message}`);
+        if (bound && !closed) {
+          console.error(`Server error on ${host}:${portRef.value}: ${(err as Error).message}`);
+        }
         return;
       }
       settled = true;
+      if (closed) return;
       const code = (err as NodeJS.ErrnoException).code;
       if (isInitial) {
         initialFailed += 1;
         console.error(`Could not listen on ${host}:${portRef.value}: ${(err as Error).message}`);
         if (code === 'EADDRNOTAVAIL') pendingRetry.add(host);
         onInitialSettled();
-      } else if (code === 'EADDRNOTAVAIL' && !closed) {
+      } else if (code === 'EADDRNOTAVAIL') {
         scheduleRetry(host);
       } else {
         console.error(`Stopped retrying ${host}:${portRef.value}: ${(err as Error).message}`);
       }
-    });
+    };
+
+    if (opts.listenFn) {
+      server = opts.listenFn(portRef.value, host, (err) => {
+        if (err) {
+          onError(err);
+        } else {
+          onListening();
+        }
+      });
+      server.on('error', onError);
+    } else {
+      // Use http.createServer(app) directly instead of Express 5's app.listen(port, host, cb):
+      // Express 5 registers cb on server.once('error', done) before returning, which invokes cb(err)
+      // on bind failures (e.g. EADDRNOTAVAIL) before a caller's own error listener runs.
+      server = http.createServer(app);
+      server.once('listening', onListening);
+      server.on('error', onError);
+      server.listen(portRef.value, host);
+    }
   };
 
   function closeAll() {
+    if (closed) return;
     closed = true;
     for (const timer of retryTimers.values()) clearTimeout(timer);
     retryTimers.clear();
     pendingRetry.clear();
-    for (const s of servers) {
-      try { s.close(); } catch {}
+    for (const s of [...servers]) {
+      try {
+        s.close();
+        s.closeIdleConnections?.();
+      } catch {}
     }
   }
 
@@ -191,5 +226,15 @@ if (isMain) {
   const boundHosts = new Set<string>();
   const app = createApp(portRef, boundHosts);
   // HOST may be a comma-separated list (e.g. "127.0.0.1,192.168.4.25") to keep the studio off other links.
-  bindHosts(app, portRef, hosts, boundHosts);
+  const { closeAll } = bindHosts(app, portRef, hosts, boundHosts);
+  let shuttingDown = false;
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    closeAll();
+    const forceExit = setTimeout(() => process.exit(0), 3000);
+    forceExit.unref();
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 }

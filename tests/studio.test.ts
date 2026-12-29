@@ -966,6 +966,292 @@ test('bindHosts retries EADDRNOTAVAIL, exits if all initial binds fail, and /api
   }
 });
 
+test('bindHosts default Node/Express listener handles real EADDRNOTAVAIL without false success logs and exits when all initial hosts fail', async () => {
+  const waitUntil = async (predicate: () => boolean, timeoutMs = 1500) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return true;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    return predicate();
+  };
+
+  const origLog = console.log;
+  const origWarn = console.warn;
+  const origError = console.error;
+  const logs: string[] = [];
+  const warnings: string[] = [];
+  const errors: string[] = [];
+  console.log = (...args: unknown[]) => { logs.push(args.map(String).join(' ')); };
+  console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(' ')); };
+  console.error = (...args: unknown[]) => { errors.push(args.map(String).join(' ')); };
+
+  // 1) Real Node/Express default listen path (no listenFn mock) with localhost + RFC 5737 unavailable IP
+  const portRef = { value: 0 };
+  const boundHosts = new Set<string>();
+  let fatalCalls = 0;
+  const app = createApp(portRef, boundHosts);
+  const handle = bindHosts(app, portRef, ['127.0.0.1', '192.0.2.1'], boundHosts, {
+    retryDelayMs: 30,
+    onAllInitialFailed: () => { fatalCalls += 1; },
+  });
+
+  try {
+    const settled = await waitUntil(
+      () => boundHosts.has('127.0.0.1') && logs.some((line) => line.includes('iPad / Wi-Fi:')),
+      1500,
+    );
+    assert.equal(settled, true, 'Timed out waiting for initial bind settlement');
+    assert.equal(fatalCalls, 0);
+    assert.ok(portRef.value > 0 && portRef.value !== 3000, `Expected non-3000 ephemeral port, got ${portRef.value}`);
+
+    // Only the actually bound address may be tracked or logged as listening
+    assert.equal(boundHosts.has('127.0.0.1'), true);
+    assert.equal(boundHosts.has('192.0.2.1'), false, 'Unavailable address must not be added to boundHosts');
+    assert.equal(handle.servers.length, 1, 'Failed server must not be pushed to servers');
+
+    assert.ok(
+      logs.some((line) => line.includes(`listening on http://127.0.0.1:${portRef.value}`)),
+      `Expected listening log for 127.0.0.1:\n${logs.join('\n')}`,
+    );
+    assert.equal(
+      logs.some((line) => line.includes('listening on http://192.0.2.1:')),
+      false,
+      `Must not claim listening success for unavailable 192.0.2.1:\n${logs.join('\n')}`,
+    );
+    assert.ok(
+      errors.some((line) => line.includes('Could not listen on 192.0.2.1:') && line.includes('EADDRNOTAVAIL')),
+      `Expected initial EADDRNOTAVAIL error log:\n${errors.join('\n')}`,
+    );
+    assert.equal(
+      errors.some((line) => line.includes('Server error on 192.0.2.1:')),
+      false,
+      `Unexpected post-bind server error for failed initial bind:\n${errors.join('\n')}`,
+    );
+    assert.ok(
+      warnings.some((line) => line.includes(`Will retry 192.0.2.1:${portRef.value}`)),
+      `Expected retry warning for 192.0.2.1:\n${warnings.join('\n')}`,
+    );
+    assert.ok(
+      logs.some((line) => line.includes(`iPad / Wi-Fi: http://localhost:${portRef.value}`)),
+      `Expected localhost-only advertised URL:\n${logs.join('\n')}`,
+    );
+
+    const health = await (await fetch(`http://127.0.0.1:${portRef.value}/api/health`)).json() as { ok: boolean };
+    assert.equal(health.ok, true);
+    const info = await (await fetch(`http://127.0.0.1:${portRef.value}/api/network/info`)).json() as {
+      urls: string[];
+      primaryUrl: string;
+      qrDataUrl: string;
+    };
+    assert.deepEqual(info.urls, [`http://localhost:${portRef.value}`]);
+    assert.equal(info.primaryUrl, `http://localhost:${portRef.value}`);
+    assert.ok(info.qrDataUrl.startsWith('data:image/png;base64,'));
+
+    // Let several retry cycles fail with EADDRNOTAVAIL and ensure state stays clean
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(boundHosts.has('192.0.2.1'), false);
+    assert.equal(handle.servers.length, 1);
+    assert.equal(errors.some((line) => line.includes('Stopped retrying 192.0.2.1:')), false);
+
+    handle.closeAll();
+    const closedCleanly = await waitUntil(() => boundHosts.size === 0 && handle.servers.length === 0, 1000);
+    assert.equal(closedCleanly, true, 'Expected closeAll() to close bound servers and clear boundHosts');
+
+    // 2) All initial binds fail through default Node/Express listener -> calls onAllInitialFailed
+    logs.length = 0;
+    warnings.length = 0;
+    errors.length = 0;
+    let allFailedCalls = 0;
+    const boundAllFail = new Set<string>();
+    const allFailHandle = bindHosts(createApp({ value: 0 }, boundAllFail), { value: 0 }, ['192.0.2.1'], boundAllFail, {
+      retryDelayMs: 30,
+      onAllInitialFailed: () => { allFailedCalls += 1; },
+    });
+    try {
+      const fired = await waitUntil(() => allFailedCalls === 1, 1000);
+      assert.equal(fired, true, 'Expected onAllInitialFailed to fire when all initial addresses fail');
+      assert.equal(boundAllFail.size, 0);
+      assert.equal(allFailHandle.servers.length, 0);
+      assert.equal(logs.some((line) => line.includes('listening on')), false);
+    } finally {
+      allFailHandle.closeAll();
+    }
+  } finally {
+    handle.closeAll();
+    console.log = origLog;
+    console.warn = origWarn;
+    console.error = origError;
+  }
+});
+
+test('bindHosts default Node/Express listener recovers staggered addresses, updates /api/network/info and QR only when bound, and stops retries on closeAll', async () => {
+  const waitUntil = async (predicate: () => boolean, timeoutMs = 2000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return true;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    return predicate();
+  };
+
+  const origListen = net.Server.prototype.listen;
+  const origNetworkInterfaces = os.networkInterfaces;
+  const origLog = console.log;
+  const origWarn = console.warn;
+  const origError = console.error;
+
+  const logs: string[] = [];
+  const warnings: string[] = [];
+  const errors: string[] = [];
+  console.log = (...args: unknown[]) => { logs.push(args.map(String).join(' ')); };
+  console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(' ')); };
+  console.error = (...args: unknown[]) => { errors.push(args.map(String).join(' ')); };
+
+  const hostA = '192.168.99.25';
+  const hostB = '192.168.99.120';
+  const hostNever = '192.168.99.200';
+  const attempts: Record<string, number> = { [hostA]: 0, [hostB]: 0, [hostNever]: 0 };
+  let allowA = false;
+  let allowB = false;
+
+  // Keep bindHosts on its real default Node/Express listener (no listenFn mock), only redirecting
+  // synthetic test LAN IPs to an unavailable address (real OS EADDRNOTAVAIL) until toggled available
+  // on distinct loopback addresses (real OS TCP bind, non-3000 ephemeral port).
+  net.Server.prototype.listen = function (...args: unknown[]) {
+    const mapped = [...args];
+    const rewriteHost = (host: string): string => {
+      if (host === hostA) {
+        attempts[hostA] += 1;
+        return allowA ? '127.0.0.2' : '192.0.2.1';
+      }
+      if (host === hostB) {
+        attempts[hostB] += 1;
+        return allowB ? '127.0.0.3' : '192.0.2.1';
+      }
+      if (host === hostNever) {
+        attempts[hostNever] += 1;
+        return '192.0.2.1';
+      }
+      return host;
+    };
+    if (typeof mapped[0] === 'object' && mapped[0] !== null && 'host' in mapped[0]) {
+      const optsObj = mapped[0] as { host?: string };
+      if (typeof optsObj.host === 'string') {
+        mapped[0] = { ...optsObj, host: rewriteHost(optsObj.host) };
+      }
+    } else if (typeof mapped[1] === 'string') {
+      mapped[1] = rewriteHost(mapped[1]);
+    }
+    return origListen.apply(this, mapped as Parameters<typeof origListen>);
+  } as typeof net.Server.prototype.listen;
+
+  os.networkInterfaces = (() => ({
+    lo: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
+    en0: [{ address: hostA, netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:55', internal: false, cidr: `${hostA}/24` }],
+    wlan0: [{ address: hostB, netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:66', internal: false, cidr: `${hostB}/24` }],
+    eth2: [{ address: hostNever, netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:77', internal: false, cidr: `${hostNever}/24` }],
+    tailscale0: [{ address: '100.100.1.1', netmask: '255.255.255.255', family: 'IPv4', mac: '00:00:00:00:00:00', internal: false, cidr: '100.100.1.1/32' }],
+  })) as unknown as typeof os.networkInterfaces;
+
+  const portRef = { value: 0 };
+  const boundHosts = new Set<string>();
+  let fatalCalls = 0;
+  const app = createApp(portRef, boundHosts);
+  const handle = bindHosts(app, portRef, ['127.0.0.1', hostA, hostB, hostNever], boundHosts, {
+    retryDelayMs: 25,
+    onAllInitialFailed: () => { fatalCalls += 1; },
+  });
+
+  try {
+    // Wait for initial settlement AND at least one repeated retry failure per unavailable host
+    const retried = await waitUntil(
+      () => boundHosts.has('127.0.0.1') && attempts[hostA] >= 2 && attempts[hostB] >= 2 && attempts[hostNever] >= 2,
+      2000,
+    );
+    assert.equal(retried, true, `Expected retries to run (attempts=${JSON.stringify(attempts)})`);
+    assert.equal(fatalCalls, 0);
+    assert.ok(portRef.value > 0 && portRef.value !== 3000);
+
+    // Before recovery: only 127.0.0.1 is bound; /api/network/info must NOT advertise unbound LAN or Tailscale IPs
+    assert.deepEqual([...boundHosts], ['127.0.0.1']);
+    assert.equal(logs.some((line) => line.includes(`listening on http://${hostA}:`)), false);
+    assert.equal(logs.some((line) => line.includes(`listening on http://${hostB}:`)), false);
+    assert.ok(warnings.some((line) => line.includes(`Will retry ${hostA}:${portRef.value}`)));
+    assert.ok(warnings.some((line) => line.includes(`Will retry ${hostB}:${portRef.value}`)));
+
+    const infoInitial = await (await fetch(`http://127.0.0.1:${portRef.value}/api/network/info`)).json() as {
+      urls: string[];
+      primaryUrl: string;
+      qrDataUrl: string;
+    };
+    assert.deepEqual(infoInitial.urls, [`http://localhost:${portRef.value}`]);
+    assert.equal(infoInitial.primaryUrl, `http://localhost:${portRef.value}`);
+
+    // Stage 1: first LAN address becomes available while second is still failing
+    allowA = true;
+    const boundA = await waitUntil(() => boundHosts.has(hostA), 2000);
+    assert.equal(boundA, true, `Timed out waiting for ${hostA} to recover`);
+    assert.equal(boundHosts.has(hostB), false);
+    assert.equal(boundHosts.has(hostNever), false);
+
+    // Verify real Express HTTP response on recovered socket (127.0.0.2)
+    const healthA = await (await fetch(`http://127.0.0.2:${portRef.value}/api/health`)).json() as { ok: boolean };
+    assert.equal(healthA.ok, true);
+
+    const infoAfterA = await (await fetch(`http://127.0.0.1:${portRef.value}/api/network/info`)).json() as {
+      urls: string[];
+      primaryUrl: string;
+      qrDataUrl: string;
+    };
+    assert.deepEqual(infoAfterA.urls, [`http://${hostA}:${portRef.value}`]);
+    assert.equal(infoAfterA.primaryUrl, `http://${hostA}:${portRef.value}`);
+    assert.notEqual(infoAfterA.qrDataUrl, infoInitial.qrDataUrl, 'QR code should update once LAN address binds');
+    assert.ok(logs.some((line) => line.includes(`listening on http://${hostA}:${portRef.value}`)));
+    assert.ok(logs.some((line) => line.includes(`iPad / Wi-Fi: http://${hostA}:${portRef.value}`)));
+
+    // Confirm second address kept retrying while first was already bound
+    const attemptsBBefore = attempts[hostB];
+    const bStillRetrying = await waitUntil(() => attempts[hostB] > attemptsBBefore, 1000);
+    assert.equal(bStillRetrying, true, `Expected ${hostB} to keep retrying independently after ${hostA} bound`);
+
+    // Stage 2: second LAN address becomes available later
+    allowB = true;
+    const boundB = await waitUntil(() => boundHosts.has(hostB), 2000);
+    assert.equal(boundB, true, `Timed out waiting for ${hostB} to recover`);
+    assert.equal(boundHosts.has(hostNever), false);
+
+    const healthB = await (await fetch(`http://127.0.0.3:${portRef.value}/api/health`)).json() as { ok: boolean };
+    assert.equal(healthB.ok, true);
+
+    const infoAfterB = await (await fetch(`http://127.0.0.1:${portRef.value}/api/network/info`)).json() as {
+      urls: string[];
+      primaryUrl: string;
+      qrDataUrl: string;
+    };
+    assert.deepEqual(infoAfterB.urls, [`http://${hostA}:${portRef.value}`, `http://${hostB}:${portRef.value}`]);
+    assert.equal(infoAfterB.primaryUrl, `http://${hostA}:${portRef.value}`);
+    assert.equal(infoAfterB.urls.some((u) => u.includes('100.100.1.1') || u.includes(hostNever)), false);
+    assert.ok(logs.some((line) => line.includes(`listening on http://${hostB}:${portRef.value}`)));
+    assert.ok(logs.some((line) => line.includes(`iPad / Wi-Fi: http://${hostA}:${portRef.value}, http://${hostB}:${portRef.value}`)));
+
+    // Shutdown/cleanup: closeAll closes all bound servers and stops retrying hostNever
+    handle.closeAll();
+    const attemptsNeverAtClose = attempts[hostNever];
+    const allClosed = await waitUntil(() => boundHosts.size === 0 && handle.servers.length === 0, 1000);
+    assert.equal(allClosed, true, 'Expected all servers to close cleanly');
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(attempts[hostNever], attemptsNeverAtClose, 'Retries must stop after closeAll()');
+  } finally {
+    handle.closeAll();
+    net.Server.prototype.listen = origListen;
+    os.networkInterfaces = origNetworkInterfaces;
+    console.log = origLog;
+    console.warn = origWarn;
+    console.error = origError;
+  }
+});
+
 test('espHttpRequest hardDeadline enforces wall-clock timeout even when partial 200 data trickles in', async () => {
   const activeTimers: Array<ReturnType<typeof setInterval>> = [];
   const sockets: net.Socket[] = [];
