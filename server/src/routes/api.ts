@@ -1,8 +1,8 @@
-import { Router } from 'express';
+import { Router, type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import QRCode from 'qrcode';
-import type { AppSettingsUpdate, SliceSettings } from '../../../shared/types.js';
-import { createSliceSettings } from '../../../shared/presets.js';
+import type { AppSettingsUpdate, MaterialId, PrintPresetId, SliceSettings } from '../../../shared/types.js';
+import { createSliceSettings, MATERIALS, PRINT_PRESETS } from '../../../shared/presets.js';
 import { cancelAiGenerationJob, getAiGenerationJob, startAiGenerationJob } from '../ai/aiJobManager.js';
 import { generateWithAi, listAvailableGeminiModels, testGeminiConnection } from '../ai/llmGenerator.js';
 import { hasMesh3dProvider, pollMesh3dJob, startMesh3dJob } from '../ai/mesh3dApi.js';
@@ -28,14 +28,24 @@ import {
 } from '../printer/tinaWifiClient.js';
 import { commandVirtualPrinter, getVirtualPrinterStatus, startVirtualPrint } from '../printer/virtualPrinter.js';
 import { inspectSampleGcode } from '../slicer/gcodeAnalyzer.js';
-import { getJobGcode, sliceModelBuffer } from '../slicer/slicerService.js';
+import {
+  MAX_MODEL_FILE_BYTES,
+  SlicerError,
+  validateSliceSettings,
+} from '../slicer/slicerErrors.js';
+import { getJobGcode, sliceModelBuffer, type SliceExecutionOptions } from '../slicer/slicerService.js';
 import { computeMeshStats, meshToBinaryStl, parseModelBuffer, transformMesh } from '../slicer/stlParser.js';
 
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 40 * 1024 * 1024 } });
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_MODEL_FILE_BYTES } });
+
+export interface ApiRouterOptions {
+  sliceOptions?: Omit<SliceExecutionOptions, 'signal'>;
+}
 
 export function createApiRouter(
   getPort: () => number,
   getBoundHosts?: () => ReadonlySet<string> | undefined,
+  options: ApiRouterOptions = {},
 ): Router {
   const router = Router();
 
@@ -209,12 +219,25 @@ export function createApiRouter(
       const stats = computeMeshStats(fitted);
       res.json({ stats, originalName: req.file.originalname });
     } catch (e) {
+      if (e instanceof SlicerError) {
+        res.status(e.statusCode).json({ error: e.message });
+        return;
+      }
       res.status(400).json({ error: e instanceof Error ? e.message : 'Could not read 3D file' });
     }
   });
 
   // --- Slicing ---
   router.post('/slice', upload.single('file'), async (req, res) => {
+    const abortController = new AbortController();
+    const onClientDisconnect = () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    };
+    res.on('close', onClientDisconnect);
+    req.on('aborted', onClientDisconnect);
+
     try {
       let modelBuffer: Buffer;
       let originalName = 'alana_model.stl';
@@ -228,24 +251,75 @@ export function createApiRouter(
         modelBuffer = found.buffer;
         originalName = `${found.item.title}.stl`;
       } else if (typeof req.body?.stlBase64 === 'string') {
-        modelBuffer = Buffer.from(req.body.stlBase64, 'base64');
+        const b64 = req.body.stlBase64;
+        if (Math.ceil((b64.length * 3) / 4) > MAX_MODEL_FILE_BYTES) {
+          res.status(413).json({ error: 'Model data is too large to slice (max 40 MB).' });
+          return;
+        }
+        modelBuffer = Buffer.from(b64, 'base64');
         originalName = String(req.body.filename || originalName);
       } else {
         res.status(400).json({ error: 'No 3D model provided to slice.' });
         return;
       }
 
+      if (modelBuffer.length === 0) {
+        res.status(400).json({ error: 'Uploaded 3D model file is empty.' });
+        return;
+      }
+
       let rawSettings: Partial<SliceSettings> = {};
       if (typeof req.body?.settings === 'string') {
-        rawSettings = JSON.parse(req.body.settings);
-      } else if (req.body?.settings && typeof req.body.settings === 'object') {
-        rawSettings = req.body.settings;
+        try {
+          const parsed = JSON.parse(req.body.settings);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            res.status(400).json({ error: 'Slice settings must be a JSON object.' });
+            return;
+          }
+          rawSettings = parsed as Partial<SliceSettings>;
+        } catch {
+          res.status(400).json({ error: 'Invalid slice settings JSON.' });
+          return;
+        }
+      } else if (req.body?.settings && typeof req.body.settings === 'object' && !Array.isArray(req.body.settings)) {
+        rawSettings = req.body.settings as Partial<SliceSettings>;
+      } else if (req.body?.settings !== undefined) {
+        res.status(400).json({ error: 'Slice settings must be an object.' });
+        return;
       }
-      const settings = createSliceSettings(rawSettings.preset || 'balanced', rawSettings.material || 'PLA', rawSettings);
-      const result = await sliceModelBuffer(modelBuffer, originalName, settings);
-      res.json(result);
+
+      const presetRaw = rawSettings.preset ?? 'balanced';
+      if (typeof presetRaw !== 'string' || !(presetRaw in PRINT_PRESETS)) {
+        res.status(400).json({ error: `Invalid print preset: "${String(presetRaw)}".` });
+        return;
+      }
+      const materialRaw = rawSettings.material ?? 'PLA';
+      if (typeof materialRaw !== 'string' || !(materialRaw in MATERIALS)) {
+        res.status(400).json({ error: `Invalid filament material: "${String(materialRaw)}".` });
+        return;
+      }
+
+      const mergedSettings = createSliceSettings(presetRaw as PrintPresetId, materialRaw as MaterialId, rawSettings);
+      const settings = validateSliceSettings(mergedSettings);
+      const result = await sliceModelBuffer(modelBuffer, originalName, settings, {
+        ...options.sliceOptions,
+        signal: abortController.signal,
+      });
+      if (!res.writableEnded && !abortController.signal.aborted) {
+        res.json(result);
+      }
     } catch (e) {
+      if (res.headersSent || res.writableEnded || abortController.signal.aborted) {
+        return;
+      }
+      if (e instanceof SlicerError) {
+        res.status(e.statusCode).json({ error: e.message });
+        return;
+      }
       res.status(500).json({ error: e instanceof Error ? e.message : 'Slicing failed' });
+    } finally {
+      res.off('close', onClientDisconnect);
+      req.off('aborted', onClientDisconnect);
     }
   });
 
@@ -305,6 +379,10 @@ export function createApiRouter(
 
       res.status(400).json({ error: 'Provide an STL/OBJ file or blueprint JSON.' });
     } catch (e) {
+      if (e instanceof SlicerError) {
+        res.status(e.statusCode).json({ error: e.message });
+        return;
+      }
       res.status(400).json({ error: e instanceof Error ? e.message : 'Failed to save model' });
     }
   });
@@ -416,6 +494,36 @@ export function createApiRouter(
     } catch (e) {
       res.status(502).json({ error: e instanceof Error ? e.message : 'Printer command failed' });
     }
+  });
+
+  // Return plain-language JSON errors for Multer upload limits and malformed payloads
+  router.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    if (err instanceof multer.MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        res.status(413).json({ error: 'Uploaded file is too large (maximum 40 MB).' });
+        return;
+      }
+      res.status(400).json({ error: err.message });
+      return;
+    }
+    if (err instanceof SlicerError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    const maybeErr = err as { type?: string; status?: number; message?: string } | null;
+    if (maybeErr?.type === 'entity.too.large') {
+      res.status(413).json({ error: 'Request payload is too large.' });
+      return;
+    }
+    if (err instanceof SyntaxError && typeof maybeErr?.status === 'number' && maybeErr.status >= 400 && maybeErr.status < 500) {
+      res.status(400).json({ error: 'Invalid JSON request body.' });
+      return;
+    }
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Unexpected server error' });
   });
 
   return router;

@@ -4,6 +4,7 @@ import {
   FillRule,
   JoinType,
   Point64,
+  type Path64,
   type Paths64,
 } from 'clipper2-js';
 import {
@@ -14,14 +15,151 @@ import {
 } from '../../../shared/types.js';
 import { MATERIALS } from '../../../shared/presets.js';
 import { buildEndGcode, buildGcodeHeader, buildStartGcode } from '../config/tina2PlusProfile.js';
-import { computeMeshStats, getMeshBounds, type ParsedMesh } from './stlParser.js';
+import { validateSliceSettings } from './slicerErrors.js';
+import { computeMeshStats, getMeshBounds, validateMesh, type ParsedMesh } from './stlParser.js';
 
 const SCALE = 1000; // mm -> microns (integer precision for Clipper2)
+const MAX_CLIPPER_COORD = 1e11; // safe integer bound well below Number.MAX_SAFE_INTEGER
+const MAX_LAYERS = 2000;
+const MAX_HATCH_LINES = 4000;
 const FILAMENT_AREA_MM2 = Math.PI * Math.pow(TINA2_PLUS_SPECS.filamentDiameter / 2, 2);
 
 const SUP_CELL_MM = 0.5;
 const SUP_GW = Math.round(TINA2_PLUS_SPECS.bedX / SUP_CELL_MM); // 200
 const SUP_GH = Math.round(TINA2_PLUS_SPECS.bedY / SUP_CELL_MM); // 220
+
+/**
+ * Sanitize a closed integer polygon before or after Clipper2 operations.
+ * Critically prevents the clipper2-js@1.2.4 infinite loop in
+ * ClipperBase.getCurrYMaximaVertex when all vertices share the same Y coordinate
+ * (minY === maxY) or contain consecutive duplicate / folded spike vertices.
+ */
+export function sanitizePath64(path: ReadonlyArray<{ x: number; y: number }>, minAbsArea = 1): Path64 | null {
+  if (!Array.isArray(path) || path.length < 3) return null;
+
+  let pts: Point64[] = [];
+  for (let i = 0; i < path.length; i++) {
+    const raw = path[i];
+    if (!raw || !Number.isFinite(raw.x) || !Number.isFinite(raw.y)) return null;
+    const x = Math.round(raw.x);
+    const y = Math.round(raw.y);
+    if (Math.abs(x) > MAX_CLIPPER_COORD || Math.abs(y) > MAX_CLIPPER_COORD) return null;
+    if (pts.length > 0 && pts[pts.length - 1].x === x && pts[pts.length - 1].y === y) {
+      continue;
+    }
+    pts.push(new Point64(x, y));
+  }
+
+  // Strip consecutive duplicates, closing duplicates, and 180-degree folded spikes
+  let changed = true;
+  let passes = 0;
+  while (changed && pts.length >= 3 && passes++ < 4) {
+    changed = false;
+    const next: Point64[] = [];
+    for (let i = 0; i < pts.length; i++) {
+      const cur = pts[i];
+      if (next.length > 0 && next[next.length - 1].x === cur.x && next[next.length - 1].y === cur.y) {
+        changed = true;
+        continue;
+      }
+      if (next.length >= 2 && next[next.length - 2].x === cur.x && next[next.length - 2].y === cur.y) {
+        next.pop();
+        changed = true;
+        continue;
+      }
+      next.push(cur);
+    }
+    while (next.length >= 2 && next[0].x === next[next.length - 1].x && next[0].y === next[next.length - 1].y) {
+      next.pop();
+      changed = true;
+    }
+    if (next.length >= 3 && next[next.length - 1].x === next[1].x && next[next.length - 1].y === next[1].y) {
+      next.shift();
+      changed = true;
+    }
+    if (next.length >= 3 && next[next.length - 2].x === next[0].x && next[next.length - 2].y === next[0].y) {
+      next.pop();
+      changed = true;
+    }
+    pts = next;
+  }
+
+  if (pts.length < 3) return null;
+
+  let minX = pts[0].x;
+  let maxX = pts[0].x;
+  let minY = pts[0].y;
+  let maxY = pts[0].y;
+  let area2 = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % pts.length];
+    if (a.x < minX) minX = a.x;
+    if (a.x > maxX) maxX = a.x;
+    if (a.y < minY) minY = a.y;
+    if (a.y > maxY) maxY = a.y;
+    area2 += a.x * b.y - b.x * a.y;
+  }
+
+  // Reject purely horizontal (minY === maxY), purely vertical (minX === maxX), or zero-area paths
+  if (minY === maxY || minX === maxX) return null;
+  const absArea = Math.abs(area2) * 0.5;
+  if (!Number.isFinite(absArea) || absArea < minAbsArea) return null;
+
+  return pts;
+}
+
+export function sanitizePaths64(paths: Paths64 | null | undefined, minAbsArea = 1): Paths64 {
+  if (!Array.isArray(paths) || paths.length === 0) return [];
+  const out: Paths64 = [];
+  for (const p of paths) {
+    const clean = sanitizePath64(p, minAbsArea);
+    if (clean) out.push(clean);
+  }
+  return out;
+}
+
+export function safeSimplifyPaths(paths: Paths64, epsilon: number, isClosed = true, minAbsArea = 1): Paths64 {
+  const cleanIn = sanitizePaths64(paths, minAbsArea);
+  if (cleanIn.length === 0) return [];
+  return sanitizePaths64(Clipper.simplifyPaths(cleanIn, epsilon, isClosed), minAbsArea);
+}
+
+export function safeUnion(subjects: Paths64, clips: Paths64, fillRule: FillRule, minAbsArea = 1): Paths64 {
+  const cleanSub = sanitizePaths64(subjects, minAbsArea);
+  const cleanClip = sanitizePaths64(clips, minAbsArea);
+  if (cleanSub.length === 0 && cleanClip.length === 0) return [];
+  return sanitizePaths64(Clipper.Union(cleanSub, cleanClip, fillRule), minAbsArea);
+}
+
+export function safeIntersect(subjects: Paths64, clips: Paths64, fillRule: FillRule, minAbsArea = 1): Paths64 {
+  const cleanSub = sanitizePaths64(subjects, minAbsArea);
+  const cleanClip = sanitizePaths64(clips, minAbsArea);
+  if (cleanSub.length === 0 || cleanClip.length === 0) return [];
+  return sanitizePaths64(Clipper.Intersect(cleanSub, cleanClip, fillRule), minAbsArea);
+}
+
+export function safeDifference(subjects: Paths64, clips: Paths64, fillRule: FillRule, minAbsArea = 1): Paths64 {
+  const cleanSub = sanitizePaths64(subjects, minAbsArea);
+  if (cleanSub.length === 0) return [];
+  const cleanClip = sanitizePaths64(clips, minAbsArea);
+  if (cleanClip.length === 0) return cleanSub;
+  return sanitizePaths64(Clipper.Difference(cleanSub, cleanClip, fillRule), minAbsArea);
+}
+
+export function safeInflatePaths(
+  paths: Paths64,
+  delta: number,
+  joinType: JoinType,
+  endType: EndType,
+  miterLimit = 2.0,
+  minAbsArea = 1,
+): Paths64 {
+  if (!Number.isFinite(delta)) return [];
+  const cleanIn = sanitizePaths64(paths, minAbsArea);
+  if (cleanIn.length === 0) return [];
+  return sanitizePaths64(Clipper.InflatePaths(cleanIn, delta, joinType, endType, miterLimit), minAbsArea);
+}
 
 interface Pt2 {
   x: number;
@@ -54,6 +192,13 @@ function sliceTrianglesAtZ(positions: Float32Array, triIndices: number[], zPlane
     const x0 = positions[i], y0 = positions[i + 1], z0 = positions[i + 2];
     const x1 = positions[i + 3], y1 = positions[i + 4], z1 = positions[i + 5];
     const x2 = positions[i + 6], y2 = positions[i + 7], z2 = positions[i + 8];
+    if (
+      !Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(z0) ||
+      !Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(z1) ||
+      !Number.isFinite(x2) || !Number.isFinite(y2) || !Number.isFinite(z2)
+    ) {
+      continue;
+    }
 
     const a0 = z0 > z, a1 = z1 > z, a2 = z2 > z;
     const sum = (a0 ? 1 : 0) + (a1 ? 1 : 0) + (a2 ? 1 : 0);
@@ -68,8 +213,14 @@ function sliceTrianglesAtZ(positions: Float32Array, triIndices: number[], zPlane
     ];
     for (const [ex0, ey0, ez0, ex1, ey1, ez1, ea0, ea1] of edges) {
       if (ea0 === ea1) continue;
-      const t = (z - ez0) / (ez1 - ez0);
-      pts.push({ x: ex0 + (ex1 - ex0) * t, y: ey0 + (ey1 - ey0) * t });
+      const denom = ez1 - ez0;
+      if (denom === 0) continue;
+      const t = (z - ez0) / denom;
+      if (!Number.isFinite(t)) continue;
+      const px = ex0 + (ex1 - ex0) * t;
+      const py = ey0 + (ey1 - ey0) * t;
+      if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
+      pts.push({ x: px, y: py });
     }
     if (pts.length !== 2) continue;
     const dx = pts[1].x - pts[0].x;
@@ -141,22 +292,23 @@ function sliceTrianglesAtZ(positions: Float32Array, triIndices: number[], zPlane
     }
   }
 
-  if (rawPaths.length === 0) return [];
+  const sanitizedRaw = sanitizePaths64(rawPaths, 1);
+  if (sanitizedRaw.length === 0) return [];
 
   // Union with NonZero cleanly fuses overlapping sub-meshes (crucial for Blueprint3D!)
+  const minSliceArea = SCALE * SCALE * 0.08;
   try {
-    const simplified = Clipper.simplifyPaths(rawPaths, 25, true);
-    const unioned = Clipper.Union(simplified, [], FillRule.NonZero);
-    const cleaned = Clipper.simplifyPaths(unioned, 25, true);
-    return cleaned.filter((p) => p.length >= 3 && Math.abs(Clipper.area(p)) > SCALE * SCALE * 0.08);
+    const simplified = safeSimplifyPaths(sanitizedRaw, 25, true, 1);
+    const unioned = safeUnion(simplified, [], FillRule.NonZero, 1);
+    return safeSimplifyPaths(unioned, 25, true, minSliceArea);
   } catch {
-    return Clipper.Union(rawPaths, [], FillRule.EvenOdd).filter((p) => p.length >= 3);
+    return safeUnion(sanitizedRaw, [], FillRule.EvenOdd, minSliceArea);
   }
 }
 
 // Fast analytical rotated scanline hatcher returning mm segments directly
 function generateHatchLines(region: Paths64, spacingMm: number, angleDeg: number): Array<[Pt2, Pt2]> {
-  if (region.length === 0) return [];
+  if (region.length === 0 || !Number.isFinite(spacingMm) || spacingMm <= 0) return [];
   const rad = (angleDeg * Math.PI) / 180;
   const cos = Math.cos(rad);
   const sin = Math.sin(rad);
@@ -178,6 +330,7 @@ function generateHatchLines(region: Paths64, spacingMm: number, angleDeg: number
       const va = a.x * cos + a.y * sin;
       const ub = -b.x * sin + b.y * cos;
       const vb = b.x * cos + b.y * sin;
+      if (!Number.isFinite(ua) || !Number.isFinite(va) || !Number.isFinite(ub) || !Number.isFinite(vb)) continue;
       if (ua < uMin) uMin = ua;
       if (ua > uMax) uMax = ua;
       if (ua !== ub) {
@@ -187,10 +340,13 @@ function generateHatchLines(region: Paths64, spacingMm: number, angleDeg: number
     }
   }
 
-  if (edges.length === 0 || !Number.isFinite(uMin)) return [];
+  if (edges.length === 0 || !Number.isFinite(uMin) || !Number.isFinite(uMax)) return [];
   const firstIdx = Math.ceil(uMin / spacing - jitter);
-  const lastIdx = Math.floor(uMax / spacing - jitter);
+  let lastIdx = Math.floor(uMax / spacing - jitter);
   if (lastIdx < firstIdx) return [];
+  if (lastIdx - firstIdx + 1 > MAX_HATCH_LINES) {
+    lastIdx = firstIdx + MAX_HATCH_LINES - 1;
+  }
 
   const count = lastIdx - firstIdx + 1;
   const buckets: number[][] = Array.from({ length: count }, () => []);
@@ -457,9 +613,11 @@ export interface BuiltinSliceOutput {
 
 export function sliceWithBuiltin(
   mesh: ParsedMesh,
-  settings: SliceSettings,
+  rawSettings: SliceSettings,
   options: { machineType: string; customStartGcode?: string; customEndGcode?: string; spoolCostPerKgUsd?: number },
 ): BuiltinSliceOutput {
+  validateMesh(mesh);
+  const settings = validateSliceSettings(rawSettings);
   const stats = computeMeshStats(mesh);
   const bounds = getMeshBounds(mesh);
   const warnings: string[] = [];
@@ -472,16 +630,16 @@ export function sliceWithBuiltin(
   }
 
   const lineWidth = TINA2_PLUS_SPECS.nozzleDiameter * 1.05; // 0.42 mm
-  const firstLayerH = Math.min(0.28, Math.max(0.2, settings.layerHeight * 1.2));
   const layerH = Math.max(0.08, Math.min(0.32, settings.layerHeight));
+  const firstLayerH = Math.min(0.28, Math.max(0.2, layerH * 1.2));
   const maxZ = Math.min(bounds.maxZ, TINA2_PLUS_SPECS.bedZ - 0.2);
 
-  // Build Z slice heights
+  // Build Z slice heights (bounded against pathological inputs)
   const zLevels: number[] = [];
-  if (maxZ >= 0.1) {
+  if (Number.isFinite(maxZ) && maxZ >= 0.1) {
     zLevels.push(firstLayerH);
     let z = firstLayerH + layerH;
-    while (z <= maxZ + 0.01) {
+    while (z <= maxZ + 0.01 && zLevels.length < MAX_LAYERS) {
       zLevels.push(Number(z.toFixed(3)));
       z += layerH;
     }
@@ -601,7 +759,7 @@ export function sliceWithBuiltin(
       const brimBucket = pLayer ? pLayer.brim : null;
       if (settings.brim) {
         for (let b = 6; b >= 1; b--) {
-          const brimPolys = Clipper.InflatePaths(polys, Math.round(b * lineWidth * SCALE), JoinType.Round, EndType.Polygon, 2.0);
+          const brimPolys = safeInflatePaths(polys, Math.round(b * lineWidth * SCALE), JoinType.Round, EndType.Polygon, 2.0);
           for (const path of brimPolys) {
             if (path.length < 3) continue;
             moveTravel(path[0].x / SCALE, path[0].y / SCALE, z);
@@ -611,7 +769,7 @@ export function sliceWithBuiltin(
         }
       } else {
         for (let s = 1; s >= 0; s--) {
-          const skirtPolys = Clipper.InflatePaths(polys, Math.round((3.0 + s * lineWidth * 1.1) * SCALE), JoinType.Round, EndType.Polygon, 2.0);
+          const skirtPolys = safeInflatePaths(polys, Math.round((3.0 + s * lineWidth * 1.1) * SCALE), JoinType.Round, EndType.Polygon, 2.0);
           for (const path of skirtPolys) {
             if (path.length < 3) continue;
             moveTravel(path[0].x / SCALE, path[0].y / SCALE, z);
@@ -638,7 +796,7 @@ export function sliceWithBuiltin(
     const wallRings: Paths64[] = [];
     for (let w = 0; w < wallCount; w++) {
       const inset = -Math.round((lineWidth * (w + 0.5)) * SCALE);
-      const ring = Clipper.InflatePaths(polys, inset, JoinType.Miter, EndType.Polygon, 2.5);
+      const ring = safeInflatePaths(polys, inset, JoinType.Miter, EndType.Polygon, 2.5);
       if (ring.length === 0) break;
       wallRings.push(ring);
     }
@@ -657,7 +815,7 @@ export function sliceWithBuiltin(
 
     // Infill & Top/Bottom solid skins
     if (wallRings.length > 0) {
-      const innerBoundary = Clipper.InflatePaths(polys, -Math.round((lineWidth * (wallRings.length + 0.1)) * SCALE), JoinType.Miter, EndType.Polygon, 2.0);
+      const innerBoundary = safeInflatePaths(polys, -Math.round((lineWidth * (wallRings.length + 0.1)) * SCALE), JoinType.Miter, EndType.Polygon, 2.0);
       if (innerBoundary.length > 0) {
         const isBottom = k < bottomSolidLayers;
         const isTop = k >= zLevels.length - topSolidLayers;
@@ -675,14 +833,14 @@ export function sliceWithBuiltin(
             solidRegion = innerBoundary;
             sparseRegion = [];
           } else {
-            const inAbove = Clipper.Intersect(innerBoundary, above, FillRule.NonZero);
-            const core = inAbove.length > 0 ? Clipper.Intersect(inAbove, below, FillRule.NonZero) : [];
+            const inAbove = safeIntersect(innerBoundary, above, FillRule.NonZero);
+            const core = inAbove.length > 0 ? safeIntersect(inAbove, below, FillRule.NonZero) : [];
             if (core.length === 0) {
               solidRegion = innerBoundary;
               sparseRegion = [];
             } else {
               sparseRegion = core;
-              solidRegion = Clipper.Difference(innerBoundary, core, FillRule.NonZero);
+              solidRegion = safeDifference(innerBoundary, core, FillRule.NonZero);
             }
           }
         }

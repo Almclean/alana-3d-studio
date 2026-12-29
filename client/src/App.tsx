@@ -85,8 +85,10 @@ export function App() {
   // Slice & Printer state
   const [sliceSettings, setSliceSettings] = useState<SliceSettings>(() => createSliceSettings('balanced', 'PLA'));
   const [sliceResult, setSliceResult] = useState<SliceResult | null>(null);
+  const [sliceError, setSliceError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'solid' | 'layers'>('solid');
   const [slicing, setSlicing] = useState(false);
+  const sliceAbortRef = useRef<AbortController | null>(null);
   const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
   const [printerError, setPrinterError] = useState<string | null>(null);
@@ -120,6 +122,11 @@ export function App() {
   }, []);
 
   const replaceGeometry = useCallback((nextGeo: THREE.BufferGeometry, scaleForStats = sliceSettings.scale) => {
+    if (sliceAbortRef.current) {
+      sliceAbortRef.current.abort();
+      sliceAbortRef.current = null;
+      setSlicing(false);
+    }
     if (activeGeoRef.current && activeGeoRef.current !== nextGeo) {
       activeGeoRef.current.dispose();
     }
@@ -127,6 +134,7 @@ export function App() {
     setGeometry(nextGeo);
     setStats(computeGeometryStats(nextGeo, scaleForStats));
     setSliceResult(null);
+    setSliceError(null);
     setViewMode('solid');
   }, [sliceSettings.scale]);
 
@@ -278,6 +286,10 @@ export function App() {
   useEffect(() => () => {
     activeAiJobIdRef.current = null;
     clearAiTimers();
+    if (sliceAbortRef.current) {
+      sliceAbortRef.current.abort();
+      sliceAbortRef.current = null;
+    }
   }, [clearAiTimers]);
 
   const cancelAiJob = useCallback(() => {
@@ -379,22 +391,40 @@ export function App() {
 
   const handleSlice = async (): Promise<SliceResult | null> => {
     if (!geometry) {
-      pushToast('Create or load a 3D model first!', 'error');
+      const msg = 'Create or load a 3D model first!';
+      setSliceError(msg);
+      pushToast(msg, 'error');
       return null;
     }
+    if (sliceAbortRef.current) {
+      sliceAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    sliceAbortRef.current = controller;
+    setSliceError(null);
     setSlicing(true);
     try {
       const stlBytes = geometryToBinaryStl(geometry);
-      const res = await api.sliceStl(stlBytes, `${modelTitle}.stl`, sliceSettings);
+      const res = await api.sliceStl(stlBytes, `${modelTitle}.stl`, sliceSettings, controller.signal);
+      if (controller.signal.aborted) return null;
       setSliceResult(res);
+      setSliceError(null);
       setViewMode('layers');
       pushToast(`Sliced ${res.layerCount} layers cleanly for Tina 2 Plus v3!`, 'success');
       return res;
     } catch (e) {
-      pushToast(e instanceof Error ? e.message : 'Slicing failed', 'error');
+      if (controller.signal.aborted || (e instanceof Error && e.name === 'AbortError')) {
+        return null;
+      }
+      const msg = e instanceof Error ? e.message : 'Slicing failed';
+      setSliceError(msg);
+      pushToast(msg, 'error');
       return null;
     } finally {
-      setSlicing(false);
+      if (sliceAbortRef.current === controller) {
+        sliceAbortRef.current = null;
+        setSlicing(false);
+      }
     }
   };
 
@@ -649,14 +679,18 @@ export function App() {
         <PrintPanel
           stats={stats}
           settings={sliceSettings}
-          onSettingsChange={(patch) => setSliceSettings((s) => ({ ...s, ...patch }))}
+          onSettingsChange={(patch) => { setSliceError(null); setSliceSettings((s) => ({ ...s, ...patch })); }}
           onPresetChange={(preset: PrintPresetId) => {
+            setSliceError(null);
             setSliceSettings((s) => createSliceSettings(preset, s.material, { brim: s.brim, supports: s.supports, scale: s.scale, rotationZ: s.rotationZ }));
           }}
           onMaterialChange={(material: MaterialId) => {
+            setSliceError(null);
             setSliceSettings((s) => createSliceSettings(s.preset, material, { brim: s.brim, supports: s.supports, scale: s.scale, rotationZ: s.rotationZ }));
           }}
           sliceResult={sliceResult}
+          sliceError={sliceError}
+          onClearSliceError={() => setSliceError(null)}
           slicing={slicing}
           sending={sending}
           onSlicePreview={() => void handleSlice()}

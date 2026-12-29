@@ -32,8 +32,17 @@ import {
   parsePrinterSubnets,
   uploadGcodeToWifiPrinter,
 } from '../server/dist/server/src/printer/tinaWifiClient.js';
-import { sliceWithBuiltin } from '../server/dist/server/src/slicer/builtinSlicer.js';
+import { FillRule, Point64 } from '../server/node_modules/clipper2-js/fesm2015/clipper2-js.mjs';
+import {
+  safeDifference,
+  safeIntersect,
+  safeUnion,
+  sanitizePath64,
+  sanitizePaths64,
+  sliceWithBuiltin,
+} from '../server/dist/server/src/slicer/builtinSlicer.js';
 import { inspectSampleGcode, parseGcodeToPreview } from '../server/dist/server/src/slicer/gcodeAnalyzer.js';
+import { ModelValidationError } from '../server/dist/server/src/slicer/slicerErrors.js';
 import { computeMeshStats, parseModelBuffer, transformMesh } from '../server/dist/server/src/slicer/stlParser.js';
 import { bindHosts, createApp, parseHosts } from '../server/dist/server/src/index.js';
 
@@ -993,6 +1002,361 @@ test('espHttpRequest hardDeadline enforces wall-clock timeout even when partial 
     for (const iv of activeTimers) clearInterval(iv);
     for (const s of sockets) s.destroy();
     srv.close();
+  }
+});
+
+test('Clipper2 sanitizer drops degenerate horizontal polygons (captured production hang case) and slices razor-thin geometry safely', () => {
+  // Exact 3-vertex horizontal cycle captured from the live hung Node process
+  const capturedCycle = [
+    new Point64(12854, 51798),
+    new Point64(12855, 51798),
+    new Point64(12855, 51798),
+  ];
+  // 3 distinct points sharing the same Y coordinate (minY === maxY)
+  const horizontalLine = [
+    new Point64(12854, 51798),
+    new Point64(12855, 51798),
+    new Point64(12856, 51798),
+  ];
+  // Vertical zero-area sliver (minX === maxX)
+  const verticalLine = [
+    new Point64(10000, 20000),
+    new Point64(10000, 25000),
+    new Point64(10000, 30000),
+  ];
+  // Non-finite corrupted polygon
+  const nanPoly = [
+    new Point64(NaN, 1000),
+    new Point64(2000, 1000),
+    new Point64(2000, 2000),
+  ];
+  // Valid 10mm x 10mm square
+  const validSquare = [
+    new Point64(10000, 10000),
+    new Point64(20000, 10000),
+    new Point64(20000, 20000),
+    new Point64(10000, 20000),
+  ];
+  // Valid 4mm x 4mm hole inside square
+  const innerSquare = [
+    new Point64(13000, 13000),
+    new Point64(17000, 13000),
+    new Point64(17000, 17000),
+    new Point64(13000, 17000),
+  ];
+
+  assert.equal(sanitizePath64(capturedCycle), null);
+  assert.equal(sanitizePath64(horizontalLine), null);
+  assert.equal(sanitizePath64(verticalLine), null);
+  assert.equal(sanitizePath64(nanPoly), null);
+  assert.equal(sanitizePaths64([capturedCycle, horizontalLine, verticalLine, nanPoly, validSquare]).length, 1);
+
+  // Passing the exact captured cycle directly into safeDifference / safeIntersect / safeUnion must return immediately
+  const t0 = Date.now();
+  const diff1 = safeDifference([capturedCycle, validSquare], [capturedCycle, innerSquare], FillRule.NonZero);
+  const diff2 = safeDifference([validSquare], [horizontalLine], FillRule.NonZero);
+  const inter = safeIntersect([capturedCycle, validSquare], [horizontalLine, innerSquare], FillRule.NonZero);
+  const uni = safeUnion([capturedCycle, horizontalLine], [verticalLine], FillRule.NonZero);
+  assert.ok(Date.now() - t0 < 500, 'Safe Clipper2 operations should finish immediately');
+  assert.ok(diff1.length >= 1, 'Expected valid difference polygon to be preserved');
+  assert.equal(diff2.length, 1, 'Subtracting only degenerate clip should return valid subject');
+  assert.equal(inter.length, 1, 'Expected valid intersection polygon to be preserved');
+  assert.deepEqual(uni, []);
+
+  // Full slice test with razor-thin stepped ledges + degenerate zero-area triangles that stress top/bottom skin Difference
+  const baseGeo = new THREE.BoxGeometry(20, 4, 20);
+  baseGeo.translate(0, 2, 0);
+  const sliverGeo = new THREE.BoxGeometry(20, 4, 0.85);
+  sliverGeo.translate(0, 6, 0);
+  const topGeo = new THREE.BoxGeometry(10, 4, 10);
+  topGeo.translate(0, 10, 0);
+
+  const b1 = parseModelBuffer(Buffer.from(geometryToBinaryStl(baseGeo)), 'b1.stl');
+  const b2 = parseModelBuffer(Buffer.from(geometryToBinaryStl(sliverGeo)), 'b2.stl');
+  const b3 = parseModelBuffer(Buffer.from(geometryToBinaryStl(topGeo)), 'b3.stl');
+  baseGeo.dispose();
+  sliverGeo.dispose();
+  topGeo.dispose();
+
+  // Inject degenerate collinear/zero-area triangles directly into the mesh
+  const extraDegenerate = new Float32Array([
+    12.854, 51.798, 0.2, 12.855, 51.798, 0.2, 12.855, 51.798, 6.0,
+    12.854, 51.798, 0.0, 12.855, 51.798, 0.0, 12.855, 51.798, 0.0,
+  ]);
+  const combined = new Float32Array(b1.positions.length + b2.positions.length + b3.positions.length + extraDegenerate.length);
+  let off = 0;
+  for (const arr of [b1.positions, b2.positions, b3.positions, extraDegenerate]) {
+    combined.set(arr, off);
+    off += arr.length;
+  }
+  const mesh = transformMesh({ positions: combined, triangleCount: combined.length / 9 }, { centerBed: true });
+  const tSlice = Date.now();
+  const sliced = sliceWithBuiltin(mesh, createSliceSettings('balanced', 'PLA', { supports: false, brim: false }), {
+    machineType: 'ENTINA TINA2Plus',
+  });
+  assert.ok(Date.now() - tSlice < 5000, 'Full slice with degenerate triangles took too long');
+  assert.ok(sliced.layerCount >= 50);
+  assert.ok(sliced.gcode.includes(';LAYER_COUNT:'));
+});
+
+test('Worker isolation kills a hung 100%-CPU worker on timeout (504), keeps /api/health responsive, supports client abort and concurrency limits (429)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alana-hung-worker-'));
+  const hungWorkerPath = path.join(tmpDir, 'hung-worker.mjs');
+  // Simulate a synchronous infinite loop (exact production failure mode: 100% CPU hang)
+  fs.writeFileSync(
+    hungWorkerPath,
+    `process.once('message', () => { while (true) {} });\n`,
+    'utf8',
+  );
+
+  const isPidAlive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code !== 'ESRCH';
+    }
+  };
+
+  const waitUntilDead = async (pid: number, maxWaitMs = 1500): Promise<boolean> => {
+    const deadline = Date.now() + maxWaitMs;
+    while (Date.now() < deadline) {
+      if (!isPidAlive(pid)) return true;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    return !isPidAlive(pid);
+  };
+
+  const cubeBase64 = makeCubeStl(15).toString('base64');
+
+  // 1) Timeout kills hung worker & /api/health stays fast while worker is stuck
+  let spawnedPid = 0;
+  let resolveSpawned: (() => void) | null = null;
+  const workerSpawned = new Promise<void>((resolve) => { resolveSpawned = resolve; });
+
+  const portRef1 = { value: 0 };
+  const server1 = http.createServer(createApp(portRef1, undefined, {
+    sliceOptions: {
+      timeoutMs: 300,
+      workerPath: hungWorkerPath,
+      onWorkerSpawned: (pid) => {
+        spawnedPid = pid;
+        resolveSpawned?.();
+      },
+    },
+  }));
+  await new Promise<void>((resolve) => server1.listen(0, '127.0.0.1', () => resolve()));
+  const addr1 = server1.address();
+  assert.ok(addr1 && typeof addr1 !== 'string');
+  portRef1.value = addr1.port;
+  const base1 = `http://127.0.0.1:${addr1.port}`;
+
+  try {
+    const slicePromise = fetch(`${base1}/api/slice`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stlBase64: cubeBase64, filename: 'hung_test.stl', settings: createSliceSettings('balanced', 'PLA') }),
+    });
+
+    await workerSpawned;
+    assert.ok(spawnedPid > 0, 'Expected child worker PID');
+
+    // Main thread must remain completely responsive while the worker spins at 100% CPU
+    const healthT0 = Date.now();
+    const healthRes = await fetch(`${base1}/api/health`);
+    const healthMs = Date.now() - healthT0;
+    assert.equal(healthRes.status, 200);
+    const healthJson = await healthRes.json() as { ok: boolean };
+    assert.equal(healthJson.ok, true);
+    assert.ok(healthMs < 150, `/api/health was slow while worker hung: ${healthMs}ms`);
+
+    const sliceRes = await slicePromise;
+    assert.equal(sliceRes.status, 504);
+    const sliceBody = await sliceRes.json() as { error?: string };
+    assert.match(sliceBody.error ?? '', /timed out/i);
+
+    assert.equal(await waitUntilDead(spawnedPid), true, `Hung worker PID ${spawnedPid} was not killed on timeout`);
+  } finally {
+    server1.close();
+  }
+
+  // 2) Client disconnect/abort kills running worker immediately + concurrency limit returns 429
+  let abortPid = 0;
+  let resolveAbortSpawned: (() => void) | null = null;
+  const abortWorkerSpawned = new Promise<void>((resolve) => { resolveAbortSpawned = resolve; });
+
+  const portRef2 = { value: 0 };
+  const server2 = http.createServer(createApp(portRef2, undefined, {
+    sliceOptions: {
+      timeoutMs: 10_000,
+      maxConcurrent: 1,
+      maxQueue: 0,
+      workerPath: hungWorkerPath,
+      onWorkerSpawned: (pid) => {
+        abortPid = pid;
+        resolveAbortSpawned?.();
+      },
+    },
+  }));
+  await new Promise<void>((resolve) => server2.listen(0, '127.0.0.1', () => resolve()));
+  const addr2 = server2.address();
+  assert.ok(addr2 && typeof addr2 !== 'string');
+  portRef2.value = addr2.port;
+  const base2 = `http://127.0.0.1:${addr2.port}`;
+
+  try {
+    const controller = new AbortController();
+    const firstReq = fetch(`${base2}/api/slice`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stlBase64: cubeBase64, filename: 'abort_test.stl', settings: createSliceSettings('balanced', 'PLA') }),
+      signal: controller.signal,
+    }).catch(() => null);
+
+    await abortWorkerSpawned;
+    assert.ok(abortPid > 0);
+
+    // Second concurrent request must be rejected cleanly with 429 while slot is occupied
+    const busyRes = await fetch(`${base2}/api/slice`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stlBase64: cubeBase64, filename: 'busy_test.stl', settings: createSliceSettings('balanced', 'PLA') }),
+    });
+    assert.equal(busyRes.status, 429);
+    const busyBody = await busyRes.json() as { error?: string };
+    assert.match(busyBody.error ?? '', /busy/i);
+
+    // Abort first request and verify worker is killed promptly (well before 10s timeout)
+    controller.abort();
+    await firstReq;
+    assert.equal(await waitUntilDead(abortPid, 1500), true, `Worker PID ${abortPid} was not killed on client abort`);
+  } finally {
+    server2.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Input validation rejects NaN/Infinity meshes, oversized triangle counts (413), and invalid slice settings (400)', async () => {
+  // 1) Binary STL containing NaN vertex coordinate
+  const nanStl = Buffer.alloc(84 + 50);
+  nanStl.writeUInt32LE(1, 80);
+  nanStl.writeFloatLE(Number.NaN, 84 + 12);
+  nanStl.writeFloatLE(10, 84 + 24);
+  nanStl.writeFloatLE(10, 84 + 40);
+
+  assert.throws(
+    () => parseModelBuffer(nanStl, 'nan.stl'),
+    (err: unknown) => err instanceof ModelValidationError && err.statusCode === 400,
+  );
+
+  // 2) Oversized triangle count rejected with 413
+  const validCube = makeCubeStl(20); // 12 triangles
+  assert.throws(
+    () => parseModelBuffer(validCube, 'cube.stl', { maxTriangles: 5 }),
+    (err: unknown) => err instanceof ModelValidationError && err.statusCode === 413,
+  );
+
+  // 3) sliceWithBuiltin rejects invalid layerHeight (zero / negative / NaN)
+  const validMesh = transformMesh(parseModelBuffer(validCube, 'cube.stl'), { centerBed: true });
+  for (const badH of [0, -0.2, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(
+      () => sliceWithBuiltin(validMesh, { ...createSliceSettings('balanced', 'PLA'), layerHeight: badH }, { machineType: 'ENTINA TINA2Plus' }),
+      (err: unknown) => err instanceof ModelValidationError && err.statusCode === 400,
+    );
+  }
+
+  // 4) API endpoints enforce validation and return clean HTTP status codes + JSON { error }
+  const portRef = { value: 0 };
+  const server = http.createServer(createApp(portRef, undefined, {
+    sliceOptions: { maxTriangles: 5 },
+  }));
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  portRef.value = addr.port;
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  const prevMaxTris = process.env.MAX_MODEL_TRIANGLES;
+  try {
+    // /api/slice rejects invalid settings with 400
+    const badSettingsRes = await fetch(`${base}/api/slice`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        stlBase64: validCube.toString('base64'),
+        filename: 'cube.stl',
+        settings: { ...createSliceSettings('balanced', 'PLA'), layerHeight: 0 },
+      }),
+    });
+    assert.equal(badSettingsRes.status, 400);
+    const badSettingsBody = await badSettingsRes.json() as { error?: string };
+    assert.match(badSettingsBody.error ?? '', /layerHeight/i);
+
+    // /api/slice rejects unknown preset with 400
+    const badPresetRes = await fetch(`${base}/api/slice`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        stlBase64: validCube.toString('base64'),
+        filename: 'cube.stl',
+        settings: { preset: 'not-a-preset' },
+      }),
+    });
+    assert.equal(badPresetRes.status, 400);
+
+    // /api/slice rejects NaN coordinates with 400
+    const nanSliceRes = await fetch(`${base}/api/slice`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        stlBase64: nanStl.toString('base64'),
+        filename: 'nan.stl',
+        settings: createSliceSettings('balanced', 'PLA'),
+      }),
+    });
+    assert.equal(nanSliceRes.status, 400);
+    const nanSliceBody = await nanSliceRes.json() as { error?: string };
+    assert.match(nanSliceBody.error ?? '', /invalid|non-finite|coordinates/i);
+
+    // /api/slice rejects triangle count above limit with 413
+    const tooManyTrisRes = await fetch(`${base}/api/slice`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        stlBase64: validCube.toString('base64'),
+        filename: 'cube.stl',
+        settings: createSliceSettings('balanced', 'PLA'),
+      }),
+    });
+    assert.equal(tooManyTrisRes.status, 413);
+    const tooManyBody = await tooManyTrisRes.json() as { error?: string };
+    assert.match(tooManyBody.error ?? '', /triangles/i);
+
+    // /api/model/inspect rejects NaN STL with 400
+    const fdNan = new FormData();
+    fdNan.append('file', new Blob([nanStl], { type: 'model/stl' }), 'nan.stl');
+    const inspectNanRes = await fetch(`${base}/api/model/inspect`, { method: 'POST', body: fdNan });
+    assert.equal(inspectNanRes.status, 400);
+
+    // /api/model/inspect rejects oversized mesh with 413 when MAX_MODEL_TRIANGLES is exceeded
+    process.env.MAX_MODEL_TRIANGLES = '100';
+    const bigGeo = new THREE.SphereGeometry(15, 16, 16); // > 100 triangles
+    const bigStl = Buffer.from(geometryToBinaryStl(bigGeo));
+    bigGeo.dispose();
+    const fdBig = new FormData();
+    fdBig.append('file', new Blob([bigStl], { type: 'model/stl' }), 'big.stl');
+    const inspectBigRes = await fetch(`${base}/api/model/inspect`, { method: 'POST', body: fdBig });
+    assert.equal(inspectBigRes.status, 413);
+
+    // /api/library also rejects oversized mesh with 413 without modifying library
+    const fdLibBig = new FormData();
+    fdLibBig.append('file', new Blob([bigStl], { type: 'model/stl' }), 'big.stl');
+    const libBigRes = await fetch(`${base}/api/library`, { method: 'POST', body: fdLibBig });
+    assert.equal(libBigRes.status, 413);
+  } finally {
+    if (prevMaxTris === undefined) delete process.env.MAX_MODEL_TRIANGLES;
+    else process.env.MAX_MODEL_TRIANGLES = prevMaxTris;
+    server.close();
   }
 });
 

@@ -15,7 +15,7 @@ const execFileAsync = promisify(execFile);
 export async function sliceWithExternal(
   mesh: ParsedMesh,
   settings: SliceSettings,
-  options: { binPath?: string; machineType: string; customStartGcode?: string; customEndGcode?: string; spoolCostPerKgUsd?: number },
+  options: { binPath?: string; machineType: string; customStartGcode?: string; customEndGcode?: string; spoolCostPerKgUsd?: number; timeoutMs?: number },
 ) {
   const bin = detectExternalSlicer(options.binPath);
   if (!bin) throw new Error('No external slicer (PrusaSlicer / OrcaSlicer / CuraEngine) found.');
@@ -55,7 +55,8 @@ export async function sliceWithExternal(
     ].join('\n');
     fs.writeFileSync(iniPath, ini, 'utf8');
 
-    await execFileAsync(bin, ['--export-gcode', '--load', iniPath, '--output', gcodePath, stlPath], { timeout: 60000 });
+    const execTimeout = Math.max(1000, Math.min(options.timeoutMs ?? 60000, 300000));
+    await execFileAsync(bin, ['--export-gcode', '--load', iniPath, '--output', gcodePath, stlPath], { timeout: execTimeout });
     const gcode = fs.readFileSync(gcodePath, 'utf8');
     const parsed = parseGcodeToPreview(gcode, settings.layerHeight);
     const stats = computeMeshStats(mesh);

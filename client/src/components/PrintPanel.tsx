@@ -39,6 +39,8 @@ interface PrintPanelProps {
   onPresetChange: (preset: PrintPresetId) => void;
   onMaterialChange: (material: MaterialId) => void;
   sliceResult: SliceResult | null;
+  sliceError?: string | null;
+  onClearSliceError?: () => void;
   slicing: boolean;
   sending: boolean;
   onSlicePreview: () => void;
@@ -59,6 +61,8 @@ export function PrintPanel({
   onPresetChange,
   onMaterialChange,
   sliceResult,
+  sliceError,
+  onClearSliceError,
   slicing,
   sending,
   onSlicePreview,
@@ -142,6 +146,25 @@ export function PrintPanel({
         {sliceResult?.warnings && sliceResult.warnings.length > 0 && (
           <div style={{ background: 'var(--amber-soft)', color: '#7a4900', padding: '0.55rem 0.7rem', borderRadius: 12, fontSize: '0.82rem', fontWeight: 600 }}>
             {sliceResult.warnings[0]}
+          </div>
+        )}
+
+        {sliceError && (
+          <div className="printer-error-box" role="alert">
+            <div className="printer-error-head">
+              <span>Slicing Error</span>
+              {onClearSliceError && (
+                <button
+                  type="button"
+                  className="printer-error-btn"
+                  aria-label="Dismiss slicing error"
+                  onClick={onClearSliceError}
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+            <p className="printer-error-text">{sliceError}</p>
           </div>
         )}
 

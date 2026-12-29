@@ -26,7 +26,9 @@ function resolveRepoRoot(startDir: string): string {
 }
 
 export const REPO_ROOT = resolveRepoRoot(__dirname);
-export const DATA_DIR = path.join(REPO_ROOT, 'data');
+export const DATA_DIR = process.env.ALANA_DATA_DIR
+  ? path.resolve(process.env.ALANA_DATA_DIR)
+  : path.join(REPO_ROOT, 'data');
 export const JOBS_DIR = path.join(DATA_DIR, 'jobs');
 export const LIBRARY_DIR = path.join(DATA_DIR, 'library');
 const SETTINGS_PATH = path.join(DATA_DIR, 'settings.json');

@@ -1,9 +1,48 @@
 import { TINA2_PLUS_SPECS, type MeshStats } from '../../../shared/types.js';
+import {
+  getMaxTrianglesLimit,
+  MAX_COORD_MM,
+  ModelValidationError,
+} from './slicerErrors.js';
 
 export interface ParsedMesh {
   /** Flat array of triangle vertices: [x0,y0,z0, x1,y1,z1, x2,y2,z2, ...] in printer Z-up mm */
   positions: Float32Array;
   triangleCount: number;
+}
+
+export interface ParseModelOptions {
+  maxTriangles?: number;
+}
+
+function assertValidCoord(value: number, context: string): number {
+  if (!Number.isFinite(value) || Math.abs(value) > MAX_COORD_MM) {
+    throw new ModelValidationError(`${context} contains invalid or out-of-range vertex coordinates.`, 400);
+  }
+  return value;
+}
+
+export function validateMesh(mesh: ParsedMesh, maxTriangles = getMaxTrianglesLimit()): void {
+  if (!mesh || !(mesh.positions instanceof Float32Array) || !Number.isInteger(mesh.triangleCount) || mesh.triangleCount <= 0) {
+    throw new ModelValidationError('3D model contains no valid triangles.', 400);
+  }
+  if (mesh.triangleCount > maxTriangles) {
+    throw new ModelValidationError(
+      `Model has ${mesh.triangleCount.toLocaleString()} triangles, which exceeds the limit of ${maxTriangles.toLocaleString()}. Try simplifying the mesh first.`,
+      413,
+      'LIMIT_ERROR',
+    );
+  }
+  const expectedLen = mesh.triangleCount * 9;
+  if (mesh.positions.length < expectedLen) {
+    throw new ModelValidationError('3D model vertex data is truncated.', 400);
+  }
+  for (let i = 0; i < expectedLen; i++) {
+    const v = mesh.positions[i];
+    if (!Number.isFinite(v) || Math.abs(v) > MAX_COORD_MM) {
+      throw new ModelValidationError('3D model contains invalid or non-finite vertex coordinates.', 400);
+    }
+  }
 }
 
 function isBinaryStl(buf: Buffer): boolean {
@@ -18,50 +57,88 @@ function isBinaryStl(buf: Buffer): boolean {
   return triCount > 0 && 84 + triCount * 50 <= buf.length;
 }
 
-export function parseBinaryStl(buf: Buffer): ParsedMesh {
-  if (buf.length < 84) throw new Error('STL file is too small to be valid.');
+export function parseBinaryStl(buf: Buffer, options: ParseModelOptions = {}): ParsedMesh {
+  if (buf.length < 84) throw new ModelValidationError('STL file is too small to be valid.', 400);
+  const limit = options.maxTriangles ?? getMaxTrianglesLimit();
   const triCount = buf.readUInt32LE(80);
   const maxTris = Math.min(triCount, Math.floor((buf.length - 84) / 50));
+  if (maxTris <= 0) throw new ModelValidationError('STL file contains no triangles.', 400);
+  if (maxTris > limit) {
+    throw new ModelValidationError(
+      `Model has ${maxTris.toLocaleString()} triangles, which exceeds the limit of ${limit.toLocaleString()}. Try simplifying the mesh first.`,
+      413,
+      'LIMIT_ERROR',
+    );
+  }
   const positions = new Float32Array(maxTris * 9);
   let off = 84;
   let out = 0;
   for (let i = 0; i < maxTris; i++) {
     // skip 12-byte normal; read 3 vertices (36 bytes); skip 2-byte attr
-    positions[out++] = buf.readFloatLE(off + 12);
-    positions[out++] = buf.readFloatLE(off + 16);
-    positions[out++] = buf.readFloatLE(off + 20);
-    positions[out++] = buf.readFloatLE(off + 24);
-    positions[out++] = buf.readFloatLE(off + 28);
-    positions[out++] = buf.readFloatLE(off + 32);
-    positions[out++] = buf.readFloatLE(off + 36);
-    positions[out++] = buf.readFloatLE(off + 40);
-    positions[out++] = buf.readFloatLE(off + 44);
+    positions[out++] = assertValidCoord(buf.readFloatLE(off + 12), 'Binary STL');
+    positions[out++] = assertValidCoord(buf.readFloatLE(off + 16), 'Binary STL');
+    positions[out++] = assertValidCoord(buf.readFloatLE(off + 20), 'Binary STL');
+    positions[out++] = assertValidCoord(buf.readFloatLE(off + 24), 'Binary STL');
+    positions[out++] = assertValidCoord(buf.readFloatLE(off + 28), 'Binary STL');
+    positions[out++] = assertValidCoord(buf.readFloatLE(off + 32), 'Binary STL');
+    positions[out++] = assertValidCoord(buf.readFloatLE(off + 36), 'Binary STL');
+    positions[out++] = assertValidCoord(buf.readFloatLE(off + 40), 'Binary STL');
+    positions[out++] = assertValidCoord(buf.readFloatLE(off + 44), 'Binary STL');
     off += 50;
   }
   return { positions, triangleCount: maxTris };
 }
 
-export function parseAsciiStl(text: string): ParsedMesh {
+export function parseAsciiStl(text: string, options: ParseModelOptions = {}): ParsedMesh {
+  const limit = options.maxTriangles ?? getMaxTrianglesLimit();
+  const maxFloats = limit * 9;
   const verts: number[] = [];
   const re = /vertex\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s+([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
-    verts.push(Number(m[1]), Number(m[2]), Number(m[3]));
+    if (verts.length + 3 > maxFloats) {
+      throw new ModelValidationError(
+        `Model exceeds the limit of ${limit.toLocaleString()} triangles. Try simplifying the mesh first.`,
+        413,
+        'LIMIT_ERROR',
+      );
+    }
+    verts.push(
+      assertValidCoord(Number(m[1]), 'ASCII STL'),
+      assertValidCoord(Number(m[2]), 'ASCII STL'),
+      assertValidCoord(Number(m[3]), 'ASCII STL'),
+    );
   }
   const triCount = Math.floor(verts.length / 9);
-  if (triCount === 0) throw new Error('No triangles found in ASCII STL.');
+  if (triCount === 0) throw new ModelValidationError('No triangles found in ASCII STL.', 400);
   return { positions: new Float32Array(verts.slice(0, triCount * 9)), triangleCount: triCount };
 }
 
-export function parseObj(text: string): ParsedMesh {
+export function parseObj(text: string, options: ParseModelOptions = {}): ParsedMesh {
+  const limit = options.maxTriangles ?? getMaxTrianglesLimit();
+  const maxRawVerts = Math.max(limit * 3, 1_000);
   const rawVerts: Array<[number, number, number]> = [];
   const out: number[] = [];
+  let triCount = 0;
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
     if (line.startsWith('v ')) {
       const p = line.split(/\s+/);
-      if (p.length >= 4) rawVerts.push([Number(p[1]), Number(p[2]), Number(p[3])]);
+      if (p.length >= 4) {
+        if (rawVerts.length >= maxRawVerts) {
+          throw new ModelValidationError(
+            `OBJ model has too many vertices (limit for ${limit.toLocaleString()} triangles). Try simplifying the mesh first.`,
+            413,
+            'LIMIT_ERROR',
+          );
+        }
+        rawVerts.push([
+          assertValidCoord(Number(p[1]), 'OBJ file'),
+          assertValidCoord(Number(p[2]), 'OBJ file'),
+          assertValidCoord(Number(p[3]), 'OBJ file'),
+        ]);
+      }
     } else if (line.startsWith('f ')) {
       const parts = line.split(/\s+/).slice(1);
       const idxs = parts.map((token) => {
@@ -73,21 +150,31 @@ export function parseObj(text: string): ParsedMesh {
         const b = rawVerts[idxs[i]];
         const c = rawVerts[idxs[i + 1]];
         if (!a || !b || !c) continue;
+        triCount += 1;
+        if (triCount > limit) {
+          throw new ModelValidationError(
+            `OBJ model exceeds the limit of ${limit.toLocaleString()} triangles. Try simplifying the mesh first.`,
+            413,
+            'LIMIT_ERROR',
+          );
+        }
         out.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
       }
     }
   }
-  const triCount = Math.floor(out.length / 9);
-  if (triCount === 0) throw new Error('No faces found in OBJ file.');
+  if (triCount === 0) throw new ModelValidationError('No faces found in OBJ file.', 400);
   return { positions: new Float32Array(out), triangleCount: triCount };
 }
 
-export function parseModelBuffer(buf: Buffer, filename = 'model.stl'): ParsedMesh {
-  if (/\.obj$/i.test(filename)) {
-    return parseObj(buf.toString('utf8'));
+export function parseModelBuffer(buf: Buffer, filename = 'model.stl', options: ParseModelOptions = {}): ParsedMesh {
+  if (!buf || buf.length === 0) {
+    throw new ModelValidationError('3D model file is empty.', 400);
   }
-  if (isBinaryStl(buf)) return parseBinaryStl(buf);
-  return parseAsciiStl(buf.toString('utf8'));
+  if (/\.obj$/i.test(filename)) {
+    return parseObj(buf.toString('utf8'), options);
+  }
+  if (isBinaryStl(buf)) return parseBinaryStl(buf, options);
+  return parseAsciiStl(buf.toString('utf8'), options);
 }
 
 export function cloneMesh(mesh: ParsedMesh): ParsedMesh {
@@ -114,12 +201,20 @@ export function transformMesh(
   mesh: ParsedMesh,
   options: { scale?: number; rotationZDeg?: number; centerBed?: boolean; autoFitIfOversized?: boolean } = {},
 ): ParsedMesh {
+  validateMesh(mesh);
   const out = cloneMesh(mesh);
   const p = out.positions;
 
   let b = getMeshBounds(out);
   const maxDim = Math.max(b.sizeX, b.sizeY, b.sizeZ);
   let scale = options.scale ?? 1;
+  if (!Number.isFinite(scale) || scale <= 0 || scale > 1000) {
+    throw new ModelValidationError(`Invalid mesh scale: ${scale}.`, 400);
+  }
+  const rotationZDeg = options.rotationZDeg ?? 0;
+  if (!Number.isFinite(rotationZDeg)) {
+    throw new ModelValidationError(`Invalid mesh rotation: ${rotationZDeg}.`, 400);
+  }
 
   // Detect meter-scale imports (< 3 mm max dimension) or huge oversized models when requested
   if (options.autoFitIfOversized && maxDim > 0) {
@@ -135,7 +230,7 @@ export function transformMesh(
 
   const cx = (b.minX + b.maxX) / 2;
   const cy = (b.minY + b.maxY) / 2;
-  const rad = ((options.rotationZDeg ?? 0) * Math.PI) / 180;
+  const rad = (rotationZDeg * Math.PI) / 180;
   const cos = Math.cos(rad);
   const sin = Math.sin(rad);
 

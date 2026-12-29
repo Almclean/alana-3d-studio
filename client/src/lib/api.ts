@@ -14,10 +14,18 @@ import type {
   SliceSettings,
 } from '@shared/types';
 
+function fallbackHttpError(status: number): string {
+  if (status === 504) return 'Slicing took too long and timed out. Try a simpler model or coarser layer height.';
+  if (status === 413) return 'Model file is too large or complex to process. Try simplifying it first.';
+  if (status === 429 || status === 503) return 'The slicer is busy right now. Please wait a moment and try again.';
+  if (status === 400) return 'Invalid model or slice settings.';
+  return `Request failed (${status})`;
+}
+
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   if (!res.ok) {
-    let msg = `Request failed (${res.status})`;
+    let msg = fallbackHttpError(res.status);
     try {
       const err = await res.json();
       if (err?.error) msg = err.error;
@@ -75,13 +83,13 @@ export const api = {
       body: JSON.stringify({ apiKey }),
     }),
 
-  sliceStl: (stlBytes: Uint8Array, filename: string, settings: SliceSettings) => {
+  sliceStl: (stlBytes: Uint8Array, filename: string, settings: SliceSettings, signal?: AbortSignal) => {
     const fd = new FormData();
     const copy = new Uint8Array(stlBytes.byteLength);
     copy.set(stlBytes);
     fd.append('file', new Blob([copy], { type: 'model/stl' }), filename);
     fd.append('settings', JSON.stringify(settings));
-    return jsonFetch<SliceResult>('/api/slice', { method: 'POST', body: fd });
+    return jsonFetch<SliceResult>('/api/slice', { method: 'POST', body: fd, signal });
   },
 
   listLibrary: () => jsonFetch<LibraryItem[]>('/api/library'),

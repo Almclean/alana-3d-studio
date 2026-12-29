@@ -7,15 +7,34 @@ import { fileURLToPath } from 'node:url';
 import { REPO_ROOT } from './config/settingsStore.js';
 import { seedStarterLibraryIfEmpty } from './library/libraryStore.js';
 import { getLanUrls } from './printer/tinaWifiClient.js';
-import { createApiRouter } from './routes/api.js';
+import { createApiRouter, type ApiRouterOptions } from './routes/api.js';
 
-export function createApp(portRef: { value: number }, boundHosts?: ReadonlySet<string>) {
+export function createApp(
+  portRef: { value: number },
+  boundHosts?: ReadonlySet<string>,
+  options?: ApiRouterOptions,
+) {
   seedStarterLibraryIfEmpty();
   const app = express();
   app.use(cors());
   app.use(express.json({ limit: '15mb' }));
 
-  app.use('/api', createApiRouter(() => portRef.value, boundHosts ? () => boundHosts : undefined));
+  app.use('/api', createApiRouter(() => portRef.value, boundHosts ? () => boundHosts : undefined, options));
+
+  // Ensure JSON parser errors on /api/* always return clean JSON instead of HTML
+  app.use('/api', (err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (res.headersSent) { next(err); return; }
+    const maybeErr = err as { type?: string; status?: number } | null;
+    if (maybeErr?.type === 'entity.too.large') {
+      res.status(413).json({ error: 'Request payload is too large.' });
+      return;
+    }
+    if (err instanceof SyntaxError && typeof maybeErr?.status === 'number' && maybeErr.status >= 400 && maybeErr.status < 500) {
+      res.status(400).json({ error: 'Invalid JSON request body.' });
+      return;
+    }
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Unexpected server error' });
+  });
 
   // Serve built React client in production (Express 5 safe fallback — no app.get('*')!)
   const clientDist = path.join(REPO_ROOT, 'client/dist');
