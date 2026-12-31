@@ -9,6 +9,7 @@ import type {
 } from '@shared/types';
 import { api } from '../lib/api';
 import { useDialogLightDismiss } from '../lib/dialogUtils';
+import type { UiMode } from '../lib/uiMode';
 
 interface SettingsDialogProps {
   open: boolean;
@@ -16,6 +17,8 @@ interface SettingsDialogProps {
   settings: AppSettingsPublic | null;
   onSaved: (next: AppSettingsPublic) => void;
   onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+  uiMode?: UiMode;
+  onUiModeChange?: (mode: UiMode) => void;
 }
 
 const GEMINI_MODEL_GROUPS = [
@@ -57,7 +60,7 @@ const KNOWN_GEMINI_MODEL_IDS = new Set<string>(
   GEMINI_MODEL_GROUPS.flatMap((g) => g.options.map((o) => o.value)),
 );
 
-export function SettingsDialog({ open, onClose, settings, onSaved, onToast }: SettingsDialogProps) {
+export function SettingsDialog({ open, onClose, settings, onSaved, onToast, uiMode, onUiModeChange }: SettingsDialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
   const sampleRef = useRef<HTMLInputElement>(null);
 
@@ -235,6 +238,26 @@ export function SettingsDialog({ open, onClose, settings, onSaved, onToast }: Se
       </div>
 
       <form onSubmit={handleSubmit} className="field" style={{ gap: '0.9rem' }}>
+        {onUiModeChange && (
+          <div className="grownups-mode-banner">
+            <div className="grownups-mode-info">
+              <label className="check-row" style={{ minHeight: 36 }}>
+                <input
+                  type="checkbox"
+                  checked={uiMode === 'kid'}
+                  onChange={(e) => {
+                    const next: UiMode = e.target.checked ? 'kid' : 'grownup';
+                    onUiModeChange(next);
+                    if (next === 'kid') handleClose();
+                  }}
+                />
+                <span>Kid Mode (Simple View for Alana)</span>
+              </label>
+              <span className="field-hint">Switch back to Alana&apos;s simple screen. Saved on this device.</span>
+            </div>
+          </div>
+        )}
+
         <fieldset className="choice-group">
           <legend className="field-legend">Connection Mode</legend>
           <div className="btn-grid-2">

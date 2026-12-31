@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { FolderOpen, Settings, Sparkles, Tablet, Wand2 } from 'lucide-react';
+import { FolderOpen, Settings, SlidersHorizontal, Sparkles, Tablet, Wand2 } from 'lucide-react';
 import {
   buildDoodleBlueprint,
   buildNameplateBlueprint,
@@ -32,10 +32,13 @@ import { LibraryPanel } from './components/LibraryPanel';
 import { PrintPanel } from './components/PrintPanel';
 import { Viewport3D } from './components/Viewport3D';
 import { SettingsDialog } from './components/SettingsDialog';
+import { GrownUpsDialog } from './components/GrownUpsDialog';
+import { KidHome } from './components/KidHome';
 import { IpadQrDialog } from './components/IpadQrDialog';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { UploadProgressDialog } from './components/UploadProgressDialog';
 import { usePrinterUpload } from './lib/usePrinterUpload';
+import { readStoredUiMode, writeStoredUiMode, type KidView, type UiMode } from './lib/uiMode';
 
 type MainTab = 'ai' | 'create' | 'library';
 type CreatorSubTab = 'nameplate' | 'voxel' | 'doodle' | 'toys';
@@ -59,6 +62,8 @@ const DEFAULT_VOXELS: Vec3[] = (() => {
 })();
 
 export function App() {
+  const [uiMode, setUiMode] = useState<UiMode>(() => readStoredUiMode());
+  const [kidView, setKidView] = useState<KidView>('home');
   const [activeTab, setActiveTab] = useState<MainTab>('ai');
   const [creatorSubTab, setCreatorSubTab] = useState<CreatorSubTab>('nameplate');
 
@@ -105,6 +110,7 @@ export function App() {
 
   // Dialogs & Toasts
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [grownUpsOpen, setGrownUpsOpen] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<LibraryItem | null>(null);
   const [confirmStopOpen, setConfirmStopOpen] = useState(false);
@@ -257,16 +263,23 @@ export function App() {
     applyVoxelList(next, voxelSize, modelTitle.startsWith('Voxel') ? modelTitle : 'Voxel Creation');
   }, [voxels, voxelMirrorX, voxelSize, applyVoxelList, modelTitle]);
 
+  const handleUiModeChange = useCallback((next: UiMode) => {
+    setUiMode(next);
+    writeStoredUiMode(next);
+  }, []);
+
   const handleAiResult = async (res: AiGenerateResponse) => {
     if (res.mode === 'blueprint' && res.blueprint) {
       await applyBlueprint(res.blueprint, 'ai');
     } else if (res.mode === 'voxel' && res.voxel) {
       setActiveTab('create');
       setCreatorSubTab('voxel');
+      setKidView('voxel');
       applyVoxelList(res.voxel.voxels, res.voxel.voxelSize, res.voxel.title);
     } else if (res.mode === 'doodle' && res.doodle) {
       setActiveTab('create');
       setCreatorSubTab('doodle');
+      setKidView('doodle');
       setExternalDoodle({ strokes: res.doodle.strokes, mode: res.doodle.mode, title: res.doodle.title });
       const bp = buildDoodleBlueprint(res.doodle.strokes, res.doodle.mode, 4.5, res.doodle.title);
       await applyBlueprint({ ...bp, suggestedColor: res.doodle.suggestedColor }, 'doodle');
@@ -413,7 +426,7 @@ export function App() {
     void startAiJob(nextPrompt, 'blueprint', false);
   };
 
-  const handleSlice = async (opts?: { silentErrors?: boolean; onError?: (msg: string) => void }): Promise<SliceResult | null> => {
+  const handleSlice = async (opts?: { silentErrors?: boolean; onError?: (msg: string) => void; switchToLayers?: boolean }): Promise<SliceResult | null> => {
     if (!geometry) {
       const msg = 'Create or load a 3D model first!';
       setSliceError(msg);
@@ -434,7 +447,9 @@ export function App() {
       if (controller.signal.aborted) return null;
       setSliceResult(res);
       setSliceError(null);
-      setViewMode('layers');
+      if (opts?.switchToLayers !== false) {
+        setViewMode('layers');
+      }
       pushToast(`Sliced ${res.layerCount} layers cleanly for Tina 2 Plus v3!`, 'success');
       return res;
     } catch (e) {
@@ -468,6 +483,7 @@ export function App() {
       let capturedSliceErr: string | null = null;
       sliced = await handleSlice({
         silentErrors: true,
+        switchToLayers: uiMode !== 'kid',
         onError: (msg) => { capturedSliceErr = msg; },
       });
       if (!sliced) {
@@ -603,6 +619,37 @@ export function App() {
     setSliceSettings((s) => ({ ...s, scale: Number(Math.max(0.25, Math.min(2.0, ratio)).toFixed(2)) }));
   };
 
+  const handleCenter = () => {
+    if (!geometry) return;
+    geometry.computeBoundingBox();
+    const bb = geometry.boundingBox!;
+    geometry.translate(-(bb.min.x + bb.max.x) / 2, -bb.min.y, -(bb.min.z + bb.max.z) / 2);
+    setSliceResult(null);
+  };
+
+  const handleRotate90 = () => {
+    setSliceSettings((s) => ({ ...s, rotationZ: (s.rotationZ + 90) % 360 }));
+  };
+
+  const handleKidViewChange = (next: KidView) => {
+    setKidView(next);
+    if (next === 'voxel') {
+      applyVoxelList(voxels, voxelSize, 'Voxel Creation');
+    }
+  };
+
+  const handleVoxelUndo = () => {
+    if (voxelHistory.length === 0) return;
+    const prev = voxelHistory[voxelHistory.length - 1];
+    setVoxelHistory((h) => h.slice(0, -1));
+    applyVoxelList(prev, voxelSize);
+  };
+
+  const handleVoxelClear = () => {
+    setVoxelHistory((h) => [...h.slice(-20), voxels]);
+    applyVoxelList([[0, 0, 0]], voxelSize);
+  };
+
   const handlePrinterCmd = async (cmd: 'pause' | 'resume' | 'cancel' | 'home' | 'preheat' | 'cooldown') => {
     setPrinterError(null);
     try {
@@ -616,107 +663,37 @@ export function App() {
   };
 
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div className="brand">
-          <img src="/icon-512.png" alt="" className="brand-icon" />
-          <div className="brand-text">
-            <h1>Alana's 3D Studio</h1>
-            <span className="brand-subtitle">Entina Tina 2 Plus v3 • 100 × 110 × 100 mm</span>
-          </div>
-        </div>
+    <div className={`app-shell${uiMode === 'kid' ? ' app-shell--kid' : ''}`}>
+      {uiMode === 'kid' ? (
+        <>
+          <header className="topbar topbar--kid">
+            <div className="brand">
+              <img src="/icon-512.png" alt="" className="brand-icon" />
+              <div className="brand-text">
+                <h1>Alana's 3D Studio</h1>
+              </div>
+            </div>
 
-        <nav aria-label="Studio modes" className="mode-tabs" role="tablist">
-          {([
-            ['ai', 'AI Maker', Sparkles],
-            ['create', 'Create', Wand2],
-            ['library', 'Library', FolderOpen],
-          ] as const).map(([id, label, Icon]) => (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              className="mode-tab"
-              aria-selected={activeTab === id}
-              onClick={() => setActiveTab(id)}
-            >
-              <Icon size={17} aria-hidden="true" />
-              <span>{label}</span>
-            </button>
-          ))}
-        </nav>
+            <div className="topbar-actions">
+              <button
+                type="button"
+                className="btn btn-soft grownups-trigger"
+                aria-label="Open grown-ups panel"
+                onClick={() => setGrownUpsOpen(true)}
+              >
+                <SlidersHorizontal size={16} aria-hidden="true" />
+                <span>Grown-ups</span>
+              </button>
+            </div>
+          </header>
 
-        <div className="topbar-actions">
-          <button type="button" className="btn btn-soft" aria-label="iPad — open on tablet" onClick={() => setQrOpen(true)}>
-            <Tablet size={17} aria-hidden="true" />
-            <span className="hide-xs">iPad</span>
-          </button>
-          <button type="button" className="btn btn-soft" aria-label="Open printer and AI settings" onClick={() => setSettingsOpen(true)}>
-            <Settings size={18} aria-hidden="true" />
-            <span>Settings</span>
-          </button>
-        </div>
-      </header>
-
-      <main className="workspace">
-        <div className="panel-column">
-          {activeTab === 'ai' && (
-            <AiMakerPanel
-              settings={appSettings}
-              currentPrompt={currentPrompt}
-              aiJob={aiJob}
-              onStartJob={startAiJob}
-              onCancelJob={cancelAiJob}
-              onRemix={handleRemix}
-              onToast={pushToast}
-            />
-          )}
-          {activeTab === 'create' && (
-            <CreatorsPanel
-              activeSubTab={creatorSubTab}
-              onSubTabChange={(sub) => {
-                setCreatorSubTab(sub);
-                if (sub === 'voxel') applyVoxelList(voxels, voxelSize, 'Voxel Creation');
-              }}
-              voxels={voxels}
-              voxelSize={voxelSize}
-              voxelTool={voxelTool}
-              voxelMirrorX={voxelMirrorX}
-              onVoxelChange={applyVoxelList}
-              onVoxelToolChange={setVoxelTool}
-              onVoxelMirrorChange={setVoxelMirrorX}
-              onVoxelUndo={() => {
-                if (voxelHistory.length === 0) return;
-                const prev = voxelHistory[voxelHistory.length - 1];
-                setVoxelHistory((h) => h.slice(0, -1));
-                applyVoxelList(prev, voxelSize);
-              }}
-              onVoxelClear={() => {
-                setVoxelHistory((h) => [...h.slice(-20), voxels]);
-                applyVoxelList([[0, 0, 0]], voxelSize);
-              }}
-              onBlueprintChange={(bp, src) => void applyBlueprint(bp, src)}
-              externalDoodle={externalDoodle}
-              onToast={pushToast}
-            />
-          )}
-          {activeTab === 'library' && (
-            <LibraryPanel
-              items={libraryItems}
-              onImportFile={(f) => void handleImportFile(f)}
-              onLoadItem={(it) => void handleLoadLibraryItem(it)}
-              onDuplicateItem={async (it) => {
-                const dup = await api.duplicateLibraryItem(it.id);
-                setLibraryItems((prev) => [dup, ...prev]);
-                pushToast(`Duplicated "${it.title}"`, 'success');
-              }}
-              onRequestDelete={(it) => setDeleteTarget(it)}
-            />
-          )}
-        </div>
-
-        <div className="viewport-column">
-          <Viewport3D
+          <KidHome
+            kidView={kidView}
+            onKidViewChange={handleKidViewChange}
+            aiJob={aiJob}
+            onStartAiJob={startAiJob}
+            onCancelAiJob={cancelAiJob}
+            onToast={pushToast}
             geometry={geometry}
             modelTitle={modelTitle}
             filamentColor={filamentColor}
@@ -724,73 +701,256 @@ export function App() {
             scale={sliceSettings.scale}
             onScaleChange={(scale) => setSliceSettings((s) => ({ ...s, scale }))}
             rotationZ={sliceSettings.rotationZ}
-            onRotate90={() => setSliceSettings((s) => ({ ...s, rotationZ: (s.rotationZ + 90) % 360 }))}
+            onRotate90={handleRotate90}
             onAutoFit={handleAutoFit}
-            onCenter={() => {
-              if (!geometry) return;
-              geometry.computeBoundingBox();
-              const bb = geometry.boundingBox!;
-              geometry.translate(-(bb.min.x + bb.max.x) / 2, -bb.min.y, -(bb.min.z + bb.max.z) / 2);
-              setSliceResult(null);
-            }}
+            onCenter={handleCenter}
             fitsBed={stats?.fitsBed ?? true}
             preview={sliceResult?.preview ?? null}
             viewMode={viewMode}
             onViewModeChange={setViewMode}
-            aiJob={aiJob}
-            voxelInteraction={{
-              active: activeTab === 'create' && creatorSubTab === 'voxel',
-              tool: voxelTool,
-              mirrorX: voxelMirrorX,
-              voxelSize,
-              voxels,
-              onToggleVoxel: handleToggleVoxel,
-            }}
+            slicing={slicing}
+            sending={sending}
+            uploadSession={upload.session}
+            onShowUploadProgress={upload.reopenModal}
+            onPrint={() => void handleSliceAndSend(true)}
+            printerStatus={printerStatus}
+            voxels={voxels}
+            voxelSize={voxelSize}
+            voxelTool={voxelTool}
+            voxelMirrorX={voxelMirrorX}
+            onVoxelChange={applyVoxelList}
+            onVoxelToolChange={setVoxelTool}
+            onVoxelMirrorChange={setVoxelMirrorX}
+            onVoxelUndo={handleVoxelUndo}
+            onVoxelClear={handleVoxelClear}
+            onToggleVoxel={handleToggleVoxel}
+            onBlueprintChange={(bp, src) => void applyBlueprint(bp, src)}
+            externalDoodle={externalDoodle}
+            libraryItems={libraryItems}
+            onImportFile={(f) => void handleImportFile(f)}
+            onLoadItem={(it) => void handleLoadLibraryItem(it)}
+            onSaveLibrary={() => void handleSaveLibrary()}
           />
-        </div>
 
-        <PrintPanel
-          stats={stats}
-          settings={sliceSettings}
-          onSettingsChange={(patch) => { setSliceError(null); setSliceSettings((s) => ({ ...s, ...patch })); }}
-          onPresetChange={(preset: PrintPresetId) => {
-            setSliceError(null);
-            setSliceSettings((s) => createSliceSettings(preset, s.material, { brim: s.brim, supports: s.supports, scale: s.scale, rotationZ: s.rotationZ }));
-          }}
-          onMaterialChange={(material: MaterialId) => {
-            setSliceError(null);
-            setSliceSettings((s) => createSliceSettings(s.preset, material, { brim: s.brim, supports: s.supports, scale: s.scale, rotationZ: s.rotationZ }));
-          }}
-          sliceResult={sliceResult}
-          sliceError={sliceError}
-          onClearSliceError={() => setSliceError(null)}
-          slicing={slicing}
-          sending={sending}
-          uploadSession={upload.session}
-          onShowUploadProgress={upload.reopenModal}
-          onSlicePreview={() => void handleSlice()}
-          onSliceAndSend={() => void handleSliceAndSend(true)}
-          onExportStl={handleExportStl}
-          onSaveLibrary={() => void handleSaveLibrary()}
-          printerStatus={printerStatus}
-          printerError={printerError}
-          onClearPrinterError={() => setPrinterError(null)}
-          onPrinterCommand={(cmd) => void handlePrinterCmd(cmd)}
-          onRequestStopPrint={() => setConfirmStopOpen(true)}
-        />
-      </main>
+          <GrownUpsDialog
+            open={grownUpsOpen}
+            onClose={() => setGrownUpsOpen(false)}
+            uiMode={uiMode}
+            onUiModeChange={handleUiModeChange}
+            onOpenQr={() => setQrOpen(true)}
+            stats={stats}
+            sliceSettings={sliceSettings}
+            onSliceSettingsChange={(patch) => { setSliceError(null); setSliceSettings((s) => ({ ...s, ...patch })); }}
+            onPresetChange={(preset: PrintPresetId) => {
+              setSliceError(null);
+              setSliceSettings((s) => createSliceSettings(preset, s.material, { brim: s.brim, supports: s.supports, scale: s.scale, rotationZ: s.rotationZ }));
+            }}
+            onMaterialChange={(material: MaterialId) => {
+              setSliceError(null);
+              setSliceSettings((s) => createSliceSettings(s.preset, material, { brim: s.brim, supports: s.supports, scale: s.scale, rotationZ: s.rotationZ }));
+            }}
+            sliceResult={sliceResult}
+            sliceError={sliceError}
+            onClearSliceError={() => setSliceError(null)}
+            slicing={slicing}
+            onSlicePreview={async () => { await handleSlice({ switchToLayers: true }); }}
+            onOpenLayerPreview={() => setViewMode('layers')}
+            onExportStl={handleExportStl}
+            onSaveLibrary={() => void handleSaveLibrary()}
+            onCenter={handleCenter}
+            onAutoFit={handleAutoFit}
+            onRotate90={handleRotate90}
+            printerStatus={printerStatus}
+            printerError={printerError}
+            onClearPrinterError={() => setPrinterError(null)}
+            onPrinterCommand={(cmd) => void handlePrinterCmd(cmd)}
+            onRequestStopPrint={() => setConfirmStopOpen(true)}
+            appSettings={appSettings}
+            onSettingsSaved={(next) => {
+              setAppSettings(next);
+              setPrinterError(null);
+              void api.getPrinterStatus().then(setPrinterStatus);
+            }}
+            aiJob={aiJob}
+            onToast={pushToast}
+          />
+        </>
+      ) : (
+        <>
+          <header className="topbar">
+            <div className="brand">
+              <img src="/icon-512.png" alt="" className="brand-icon" />
+              <div className="brand-text">
+                <h1>Alana's 3D Studio</h1>
+                <span className="brand-subtitle">Entina Tina 2 Plus v3 • 100 × 110 × 100 mm</span>
+              </div>
+            </div>
 
-      <SettingsDialog
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        settings={appSettings}
-        onSaved={(next) => {
-          setAppSettings(next);
-          setPrinterError(null);
-          void api.getPrinterStatus().then(setPrinterStatus);
-        }}
-        onToast={pushToast}
-      />
+            <nav aria-label="Studio modes" className="mode-tabs" role="tablist">
+              {([
+                ['ai', 'AI Maker', Sparkles],
+                ['create', 'Create', Wand2],
+                ['library', 'Library', FolderOpen],
+              ] as const).map(([id, label, Icon]) => (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  className="mode-tab"
+                  aria-selected={activeTab === id}
+                  onClick={() => setActiveTab(id)}
+                >
+                  <Icon size={17} aria-hidden="true" />
+                  <span>{label}</span>
+                </button>
+              ))}
+            </nav>
+
+            <div className="topbar-actions">
+              <button
+                type="button"
+                className="btn btn-teal"
+                style={{ minHeight: 42, padding: '0.4rem 0.8rem', fontSize: '0.88rem' }}
+                aria-label="Switch to Kid Mode"
+                onClick={() => handleUiModeChange('kid')}
+              >
+                <Sparkles size={16} aria-hidden="true" />
+                <span>Kid Mode</span>
+              </button>
+              <button type="button" className="btn btn-soft" aria-label="iPad — open on tablet" onClick={() => setQrOpen(true)}>
+                <Tablet size={17} aria-hidden="true" />
+                <span className="hide-xs">iPad</span>
+              </button>
+              <button type="button" className="btn btn-soft" aria-label="Open printer and AI settings" onClick={() => setSettingsOpen(true)}>
+                <Settings size={18} aria-hidden="true" />
+                <span>Settings</span>
+              </button>
+            </div>
+          </header>
+
+          <main className="workspace">
+            <div className="panel-column">
+              {activeTab === 'ai' && (
+                <AiMakerPanel
+                  settings={appSettings}
+                  currentPrompt={currentPrompt}
+                  aiJob={aiJob}
+                  onStartJob={startAiJob}
+                  onCancelJob={cancelAiJob}
+                  onRemix={handleRemix}
+                  onToast={pushToast}
+                />
+              )}
+              {activeTab === 'create' && (
+                <CreatorsPanel
+                  activeSubTab={creatorSubTab}
+                  onSubTabChange={(sub) => {
+                    setCreatorSubTab(sub);
+                    if (sub === 'voxel') applyVoxelList(voxels, voxelSize, 'Voxel Creation');
+                  }}
+                  voxels={voxels}
+                  voxelSize={voxelSize}
+                  voxelTool={voxelTool}
+                  voxelMirrorX={voxelMirrorX}
+                  onVoxelChange={applyVoxelList}
+                  onVoxelToolChange={setVoxelTool}
+                  onVoxelMirrorChange={setVoxelMirrorX}
+                  onVoxelUndo={handleVoxelUndo}
+                  onVoxelClear={handleVoxelClear}
+                  onBlueprintChange={(bp, src) => void applyBlueprint(bp, src)}
+                  externalDoodle={externalDoodle}
+                  onToast={pushToast}
+                />
+              )}
+              {activeTab === 'library' && (
+                <LibraryPanel
+                  items={libraryItems}
+                  onImportFile={(f) => void handleImportFile(f)}
+                  onLoadItem={(it) => void handleLoadLibraryItem(it)}
+                  onDuplicateItem={async (it) => {
+                    const dup = await api.duplicateLibraryItem(it.id);
+                    setLibraryItems((prev) => [dup, ...prev]);
+                    pushToast(`Duplicated "${it.title}"`, 'success');
+                  }}
+                  onRequestDelete={(it) => setDeleteTarget(it)}
+                />
+              )}
+            </div>
+
+            <div className="viewport-column">
+              <Viewport3D
+                geometry={geometry}
+                modelTitle={modelTitle}
+                filamentColor={filamentColor}
+                onColorChange={setFilamentColor}
+                scale={sliceSettings.scale}
+                onScaleChange={(scale) => setSliceSettings((s) => ({ ...s, scale }))}
+                rotationZ={sliceSettings.rotationZ}
+                onRotate90={handleRotate90}
+                onAutoFit={handleAutoFit}
+                onCenter={handleCenter}
+                fitsBed={stats?.fitsBed ?? true}
+                preview={sliceResult?.preview ?? null}
+                viewMode={viewMode}
+                onViewModeChange={setViewMode}
+                aiJob={aiJob}
+                voxelInteraction={{
+                  active: activeTab === 'create' && creatorSubTab === 'voxel',
+                  tool: voxelTool,
+                  mirrorX: voxelMirrorX,
+                  voxelSize,
+                  voxels,
+                  onToggleVoxel: handleToggleVoxel,
+                }}
+              />
+            </div>
+
+            <PrintPanel
+              stats={stats}
+              settings={sliceSettings}
+              onSettingsChange={(patch) => { setSliceError(null); setSliceSettings((s) => ({ ...s, ...patch })); }}
+              onPresetChange={(preset: PrintPresetId) => {
+                setSliceError(null);
+                setSliceSettings((s) => createSliceSettings(preset, s.material, { brim: s.brim, supports: s.supports, scale: s.scale, rotationZ: s.rotationZ }));
+              }}
+              onMaterialChange={(material: MaterialId) => {
+                setSliceError(null);
+                setSliceSettings((s) => createSliceSettings(s.preset, material, { brim: s.brim, supports: s.supports, scale: s.scale, rotationZ: s.rotationZ }));
+              }}
+              sliceResult={sliceResult}
+              sliceError={sliceError}
+              onClearSliceError={() => setSliceError(null)}
+              slicing={slicing}
+              sending={sending}
+              uploadSession={upload.session}
+              onShowUploadProgress={upload.reopenModal}
+              onSlicePreview={() => void handleSlice()}
+              onSliceAndSend={() => void handleSliceAndSend(true)}
+              onExportStl={handleExportStl}
+              onSaveLibrary={() => void handleSaveLibrary()}
+              printerStatus={printerStatus}
+              printerError={printerError}
+              onClearPrinterError={() => setPrinterError(null)}
+              onPrinterCommand={(cmd) => void handlePrinterCmd(cmd)}
+              onRequestStopPrint={() => setConfirmStopOpen(true)}
+            />
+          </main>
+
+          <SettingsDialog
+            open={settingsOpen}
+            onClose={() => setSettingsOpen(false)}
+            settings={appSettings}
+            onSaved={(next) => {
+              setAppSettings(next);
+              setPrinterError(null);
+              void api.getPrinterStatus().then(setPrinterStatus);
+            }}
+            onToast={pushToast}
+            uiMode={uiMode}
+            onUiModeChange={handleUiModeChange}
+          />
+        </>
+      )}
 
       <IpadQrDialog open={qrOpen} onClose={() => setQrOpen(false)} />
 

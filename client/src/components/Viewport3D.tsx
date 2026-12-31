@@ -47,6 +47,7 @@ interface Viewport3DProps {
   onViewModeChange: (mode: 'solid' | 'layers') => void;
   voxelInteraction: VoxelInteractionProps;
   aiJob?: AiGenJobStatus | null;
+  kidMode?: boolean;
 }
 
 function createPeiPlateTexture(): THREE.CanvasTexture {
@@ -137,6 +138,7 @@ export function Viewport3D({
   onViewModeChange,
   voxelInteraction,
   aiJob,
+  kidMode = false,
 }: Viewport3DProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [webglError, setWebglError] = useState(false);
@@ -547,7 +549,7 @@ export function Viewport3D({
   }, [layerBundle, maxVisibleLayer, viewMode]);
 
   return (
-    <section className="card viewport-card" aria-label="3D build plate preview">
+    <section className={`card viewport-card${kidMode ? ' viewport-card--kid' : ''}`} aria-label="3D build plate preview">
       <div className="viewport-stage" ref={containerRef}>
         {webglError && (
           <div style={{ padding: '2rem', textAlign: 'center' }}>
@@ -562,25 +564,38 @@ export function Viewport3D({
             <span>{modelTitle}</span>
           </div>
 
-          <div className="viewport-pill" role="group" aria-label="Preview mode">
-            <button
-              type="button"
-              className={`btn btn-soft ${viewMode === 'solid' ? 'active' : ''}`}
-              style={{ minHeight: 34, padding: '0.2rem 0.65rem', fontSize: '0.8rem' }}
-              onClick={() => onViewModeChange('solid')}
-            >
-              <Box size={14} aria-hidden="true" /> 3D
-            </button>
-            <button
-              type="button"
-              className={`btn btn-soft ${viewMode === 'layers' ? 'active' : ''}`}
-              style={{ minHeight: 34, padding: '0.2rem 0.65rem', fontSize: '0.8rem' }}
-              disabled={!preview}
-              onClick={() => onViewModeChange('layers')}
-            >
-              <Layers size={14} aria-hidden="true" /> Layers
-            </button>
-          </div>
+          {!kidMode ? (
+            <div className="viewport-pill" role="group" aria-label="Preview mode">
+              <button
+                type="button"
+                className={`btn btn-soft ${viewMode === 'solid' ? 'active' : ''}`}
+                style={{ minHeight: 34, padding: '0.2rem 0.65rem', fontSize: '0.8rem' }}
+                onClick={() => onViewModeChange('solid')}
+              >
+                <Box size={14} aria-hidden="true" /> 3D
+              </button>
+              <button
+                type="button"
+                className={`btn btn-soft ${viewMode === 'layers' ? 'active' : ''}`}
+                style={{ minHeight: 34, padding: '0.2rem 0.65rem', fontSize: '0.8rem' }}
+                disabled={!preview}
+                onClick={() => onViewModeChange('layers')}
+              >
+                <Layers size={14} aria-hidden="true" /> Layers
+              </button>
+            </div>
+          ) : viewMode === 'layers' ? (
+            <div className="viewport-pill">
+              <button
+                type="button"
+                className="btn btn-teal"
+                style={{ minHeight: 34, padding: '0.2rem 0.75rem', fontSize: '0.82rem' }}
+                onClick={() => onViewModeChange('solid')}
+              >
+                <Box size={14} aria-hidden="true" /> Back to 3D
+              </button>
+            </div>
+          ) : null}
         </div>
 
         {aiJob?.status === 'running' && (() => {
@@ -659,9 +674,11 @@ export function Viewport3D({
       )}
 
       <div className="swatch-row">
-        <span style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--ink-muted)' }}>
-          Filament Preview:
-        </span>
+        {!kidMode && (
+          <span style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--ink-muted)' }}>
+            Filament Preview:
+          </span>
+        )}
         <div className="swatches" role="group" aria-label="Filament color preview">
           {FILAMENT_COLORS.map((c) => (
             <button
@@ -678,34 +695,45 @@ export function Viewport3D({
         </div>
       </div>
 
-      <div className="transform-bar">
-        <button type="button" className="btn btn-soft" onClick={onCenter}>
-          <Crosshair size={15} aria-hidden="true" /> Center
-        </button>
-        <button type="button" className="btn btn-soft" onClick={onAutoFit}>
-          <Maximize2 size={15} aria-hidden="true" /> Auto-Fit
-        </button>
-        <button type="button" className="btn btn-soft" onClick={onRotate90}>
-          <RotateCw size={15} aria-hidden="true" /> Turn 90°
-        </button>
-        <button type="button" className="btn btn-soft" onClick={() => sceneRef.current?.resetCamera()}>
-          <Scan size={15} aria-hidden="true" /> Reset View
-        </button>
+      {kidMode ? (
+        !fitsBed && (
+          <div className="kid-fit-banner">
+            <span>This toy is a little too big!</span>
+            <button type="button" className="btn btn-teal" onClick={onAutoFit}>
+              <Maximize2 size={16} aria-hidden="true" /> Make It Fit!
+            </button>
+          </div>
+        )
+      ) : (
+        <div className="transform-bar">
+          <button type="button" className="btn btn-soft" onClick={onCenter}>
+            <Crosshair size={15} aria-hidden="true" /> Center
+          </button>
+          <button type="button" className="btn btn-soft" onClick={onAutoFit}>
+            <Maximize2 size={15} aria-hidden="true" /> Auto-Fit
+          </button>
+          <button type="button" className="btn btn-soft" onClick={onRotate90}>
+            <RotateCw size={15} aria-hidden="true" /> Turn 90°
+          </button>
+          <button type="button" className="btn btn-soft" onClick={() => sceneRef.current?.resetCamera()}>
+            <Scan size={15} aria-hidden="true" /> Reset View
+          </button>
 
-        <div className="scale-inline">
-          <label htmlFor="model-scale">Size {Math.round(scale * 100)}%</label>
-          <input
-            id="model-scale"
-            type="range"
-            min={0.25}
-            max={2.0}
-            step={0.05}
-            value={scale}
-            style={{ width: 92 }}
-            onChange={(e) => onScaleChange(Number(e.target.value))}
-          />
+          <div className="scale-inline">
+            <label htmlFor="model-scale">Size {Math.round(scale * 100)}%</label>
+            <input
+              id="model-scale"
+              type="range"
+              min={0.25}
+              max={2.0}
+              step={0.05}
+              value={scale}
+              style={{ width: 92 }}
+              onChange={(e) => onScaleChange(Number(e.target.value))}
+            />
+          </div>
         </div>
-      </div>
+      )}
     </section>
   );
 }
