@@ -1,3 +1,4 @@
+import { MATERIALS } from '../../../shared/presets.js';
 import { randomUUID } from 'node:crypto';
 import type { PrinterStatus, PrinterUploadJobStatus } from '../../../shared/types.js';
 import { loadSettings } from '../config/settingsStore.js';
@@ -133,8 +134,8 @@ export function startPrinterUpload(
 
   const jobId = String(params.jobId || '').trim();
   const startPrint = params.startPrint !== false;
-  const nozzleTemp = Number(params.nozzleTemp || 210);
-  const bedTemp = Number(params.bedTemp || 55);
+  const nozzleTemp = Number(params.nozzleTemp || MATERIALS.PLA.nozzleTemp);
+  const bedTemp = Number(params.bedTemp || MATERIALS.PLA.bedTemp);
   const clientRequestId =
     typeof params.clientRequestId === 'string' && params.clientRequestId.trim()
       ? params.clientRequestId.trim().slice(0, 120)

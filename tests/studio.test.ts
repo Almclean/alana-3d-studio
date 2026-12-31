@@ -6,6 +6,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import type { SliceSettings } from '../shared/types.js';
 import * as THREE from '../server/node_modules/three/build/three.module.js';
 import {
   buildNameplateBlueprint,
@@ -108,7 +109,7 @@ test('built-in Clipper2 slicer emits valid Tina 2 Plus v3 Marlin G-code for 20mm
   assert.ok(sliced.gcode.includes(';LAYER_COUNT:'));
   assert.ok(sliced.gcode.includes('G29'));
   assert.ok(sliced.gcode.includes('M190 S55'));
-  assert.ok(sliced.gcode.includes('M109 S210'));
+  assert.ok(sliced.gcode.includes('M109 S205'));
 
   // Zero T0 suffixes on temp commands
   for (const line of sliced.gcode.split('\n')) {
@@ -131,6 +132,166 @@ test('built-in Clipper2 slicer emits valid Tina 2 Plus v3 Marlin G-code for 20mm
   assert.ok(mins >= 5 && mins <= 40, `Expected realistic build time, got ${mins.toFixed(1)} min`);
   assert.ok(sliced.filamentMm >= 400 && sliced.filamentMm <= 3500, `Unexpected filament length: ${sliced.filamentMm} mm`);
   assert.ok(sliced.preview.layers.length >= 90);
+});
+
+// Boxes in printer XYZ coordinates, with Z measured from the bed.
+type Box = [x: number, y: number, z: number, width: number, depth: number, height: number];
+
+function sliceBoxes(boxes: Box[], settings: Partial<SliceSettings> = {}) {
+  const vertices: number[] = [];
+  for (const [x, y, z, width, depth, height] of boxes) {
+    const geo = new THREE.BoxGeometry(width, depth, height).toNonIndexed();
+    geo.translate(x + width / 2, y + depth / 2, z + height / 2);
+    vertices.push(...geo.getAttribute('position').array);
+    geo.dispose();
+  }
+  return sliceWithBuiltin(
+    { positions: Float32Array.from(vertices), triangleCount: vertices.length / 9 },
+    createSliceSettings('balanced', 'PLA', { supports: true, ...settings }),
+    { machineType: TINA2_PLUS_SPECS.defaultMachineType },
+  );
+}
+
+test('direct-drive retract covers travel, pairs every M82 prime, and leaves deposited E unchanged', () => {
+  const result = sliceBoxes([[40, 49, 0, 6, 12, 6], [40, 51, 6, 18, 8, 1.2]]);
+  const body = result.gcode.split(';LAYER:0\n')[1].split(';(**** end.gcode')[0];
+  let x = 85, y = 4, e = 0; // purge end, after G92 E0
+  let layer = 0, type = '';
+  let parked: number | null = null;
+  let short = 0, medium = 0, long = 0, supportMoves = 0;
+  for (const line of body.split('\n')) {
+    if (line.startsWith(';LAYER:')) layer = Number(line.slice(7));
+    if (line.startsWith(';TYPE:')) type = line.slice(6);
+    if (!/^G[01] /.test(line)) continue;
+    const p = Object.fromEntries(line.split(' ').slice(1).map(token => [token[0], Number(token.slice(1))]));
+    if (!('X' in p)) {
+      assert.equal(p.F, 2100);
+      if (parked === null) {
+        parked = e;
+        assert.ok(Math.abs(p.E - e + 1.5) < 0.0001);
+      } else {
+        assert.equal(p.E, parked, 'restore exactly the previous absolute E');
+        parked = null;
+      }
+      e = p.E;
+      continue;
+    }
+
+    const d = Math.hypot(p.X - x, p.Y - y);
+    if (line.startsWith('G0 ')) {
+      assert.equal(parked !== null, d >= 1 - 1e-8, `retraction state at ${d} mm travel`);
+      if (d < 1 - 1e-8) short++;
+      else if (d <= 2.5) medium++;
+      else long++;
+    } else {
+      assert.equal(parked, null, 'prime before extruding');
+      assert.ok(p.E > e);
+      if (type === 'SUPPORT') {
+        const area = Math.PI * (1.75 / 2) ** 2;
+        const width = (p.E - e) * area / (d * (layer ? 0.2 : 0.24));
+        assert.ok(Math.abs(width - 0.48) < 0.005, `support bead width ${width}`);
+        assert.ok(p.F <= 55 * 60);
+        supportMoves++;
+      }
+      e = p.E;
+    }
+    x = p.X;
+    y = p.Y;
+  }
+  assert.equal(parked, null);
+  assert.ok(short && medium && long && supportMoves);
+  assert.ok(Math.abs(e - result.filamentMm) < 0.051);
+});
+
+test('skin travels finish one island before crossing the open gap to the next', () => {
+  const { gcode } = sliceBoxes([[32, 50, 0, 8, 10, 2], [60, 50, 0, 8, 10, 2]], { supports: false });
+  const skin = gcode.split(';LAYER:1\n')[0].split(';TYPE:SKIN\n')[1];
+  const islands = [...skin.matchAll(/^G1 F\d+ X([\d.]+)/gm)].map(m => Number(m[1]) < 50);
+  assert.ok(islands.includes(true) && islands.includes(false));
+  assert.equal(islands.filter((side, i) => i > 0 && islands[i - 1] !== side).length, 1);
+});
+
+function extents(coords: number[]) {
+  const xs = coords.filter((_, i) => i % 2 === 0);
+  const ys = coords.filter((_, i) => i % 2 === 1);
+  return { left: Math.min(...xs), right: Math.max(...xs), front: Math.min(...ys), back: Math.max(...ys) };
+}
+
+test('cantilever has a wide solid foot, closed walls, alternating braces, side clearance and a peel gap', () => {
+  const { layers } = sliceBoxes([[40, 49, 0, 6, 12, 6], [40, 51, 6, 18, 8, 1.2]]).preview;
+  const foot = extents(layers[0].support);
+  const post = extents(layers[1].support);
+  assert.ok(foot.right - post.right > 1.3 && post.front - foot.front > 1.3 && foot.back - post.back > 1.3);
+  assert.ok(foot.left > 46.4 && post.left > 46.4, 'clear of the vertical part even at the foot');
+  assert.ok(layers[0].support.length > 2 * layers[2].support.length, 'dense pad');
+  assert.ok(extents(layers[0].brim).right > foot.right + 2.9, 'skirt clears the pad');
+
+  const roof = layers.findIndex(l => l.z >= 6);
+  for (let i = 1; i < roof - 1; i++) {
+    const path = layers[i].support;
+    assert.deepEqual(extents(path), post, 'continuous footprint on every layer');
+    assert.deepEqual(path.slice(0, 2), path.slice(14, 16), 'closed rectangle');
+    for (let j = 4; j < 16; j += 4) assert.deepEqual(path.slice(j - 2, j), path.slice(j, j + 2));
+    assert.ok(path.length > 16, 'interior braces');
+    for (let j = 16; j < path.length; j += 4) {
+      const [x0, y0, x1, y1] = path.slice(j, j + 4);
+      if (i % 2) {
+        assert.equal(x0, x1);
+        assert.deepEqual([Math.min(y0, y1), Math.max(y0, y1)], [post.front, post.back]);
+      } else {
+        assert.equal(y0, y1);
+        assert.deepEqual([Math.min(x0, x1), Math.max(x0, x1)], [post.left, post.right]);
+      }
+    }
+  }
+  assert.ok(layers.slice(roof - 1).every(l => !l.support.length), 'leave one empty layer under the roof');
+});
+
+test('supports stop at a solid platform with a release gap and skip tiny isolated overhangs', () => {
+  const { layers } = sliceBoxes([
+    [30, 40, 0, 36, 30, 1.2], [40, 49, 1.2, 6, 12, 4.8], [40, 51, 6, 18, 8, 1.2],
+    [75, 55, 6, 0.8, 0.8, 1.2],
+  ]).preview;
+  const first = layers.findIndex(l => l.support.length > 0);
+  assert.equal(layers[first].z, 1.44, 'platform ends at 1.04, 1.24 left empty');
+  assert.ok(extents(layers[first].support).right > extents(layers[first + 1].support).right + 1);
+  assert.ok(layers.some(l => extents(l.walls).right > 75), 'small feature is in the model');
+  assert.ok(layers.every(l => extents(l.support).right < 66), 'no detached post under the small feature');
+});
+
+test('fine layers leave two release layers and Extra Grip Brim works independently of supports', () => {
+  const boxes: Box[] = [[40, 49, 0, 6, 12, 6], [40, 51, 6, 18, 8, 1.2]];
+  const { layers } = sliceBoxes(boxes, { layerHeight: 0.12, brim: true }).preview;
+  const roof = layers.findIndex(l => l.z >= 6);
+  assert.ok(layers[roof - 3].support.length);
+  assert.ok(layers.slice(roof - 2).every(l => !l.support.length));
+  assert.ok(extents(layers[0].brim).right > extents(layers[0].support).right + 2);
+  const off = sliceBoxes(boxes, { supports: false, brim: true });
+  assert.doesNotMatch(off.gcode, /;TYPE:SUPPORT/);
+  assert.ok(off.preview.layers[0].brim.length);
+});
+
+test('wall and skin offsets stay inside the part, including corners opposite the closing edge', () => {
+  const { layers } = sliceBoxes([[40, 45, 0, 20, 20, 2]], { supports: false }).preview;
+  for (const l of layers) {
+    assert.deepEqual(extents(l.walls), { left: 40.2, right: 59.8, front: 45.2, back: 64.8 });
+    const fill = extents(l.infill);
+    assert.ok(fill.left > 40 && fill.right < 60 && fill.front > 45 && fill.back < 65);
+    assert.equal(l.support.length, 0);
+  }
+});
+
+test('PLA fan is off for adhesion and full on layer 1, while explicit settings and other profiles still apply', () => {
+  const mesh = transformMesh(parseModelBuffer(makeCubeStl(4)), { centerBed: true });
+  const options = { machineType: TINA2_PLUS_SPECS.defaultMachineType };
+  const pla = sliceWithBuiltin(mesh, createSliceSettings(), options).gcode;
+  assert.match(pla, /M104 S150\b[^]*M107\b[^]*M109 S205\b[^]*;LAYER:0\n/);
+  assert.match(pla, /;LAYER:1\nM106 S255\n/);
+  assert.deepEqual(pla.match(/^M10[67]\b/gm), ['M107', 'M106', 'M107']);
+  const custom = createSliceSettings('balanced', 'PLA', { nozzleTemp: 210, fanPercent: 40 });
+  assert.match(sliceWithBuiltin(mesh, custom, options).gcode, /M109 S210\b[^]*;LAYER:1\nM106 S102\n/);
+  assert.match(sliceWithBuiltin(mesh, createSliceSettings('balanced', 'PETG'), options).gcode, /M109 S235\b[^]*M106 S115\b/);
+  assert.match(sliceWithBuiltin(mesh, createSliceSettings('quick-quiet', 'PLA'), options).gcode, /M106 S204\b/);
 });
 
 test('built-in slicer cleanly fuses composite blueprint mesh (nameplate + text)', () => {
@@ -270,8 +431,10 @@ test('Express API endpoints work end-to-end', async () => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ jobId: slice.jobId, startPrint: true }),
-    })).json() as { ok: boolean; status: { stateText: string } };
+    })).json() as { ok: boolean; status: { stateText: string; nozzleTarget: number; bedTarget: number } };
     assert.equal(send.ok, true);
+    assert.equal(send.status.nozzleTarget, 205);
+    assert.equal(send.status.bedTarget, 55);
     assert.equal(send.status.stateText, 'Heating');
 
     const status = await (await fetch(`${base}/api/printer/status`)).json() as { connected: boolean };

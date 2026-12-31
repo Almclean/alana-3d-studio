@@ -1,3 +1,4 @@
+import { MATERIALS } from '@shared/presets';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PrinterConnectionMode, PrinterUploadJobStatus, PrinterUploadPhase } from '@shared/types';
 import { api, ApiRequestError } from './api';
@@ -60,8 +61,8 @@ function jobToSession(
     filename: job.filename,
     mode: job.mode,
     startPrint: job.startPrint,
-    nozzleTemp: temps?.nozzleTemp ?? prev?.nozzleTemp ?? 210,
-    bedTemp: temps?.bedTemp ?? prev?.bedTemp ?? 55,
+    nozzleTemp: temps?.nozzleTemp ?? prev?.nozzleTemp ?? MATERIALS.PLA.nozzleTemp,
+    bedTemp: temps?.bedTemp ?? prev?.bedTemp ?? MATERIALS.PLA.bedTemp,
     bytesSent: job.bytesSent,
     totalBytes: job.totalBytes,
     percent: job.percent,
@@ -253,7 +254,7 @@ export function usePrinterUpload(options: UsePrinterUploadOptions = {}) {
     };
   }, [applyJobUpdate, startTracking, stopTracking]);
 
-  const beginSlicing = useCallback((filename: string, startPrint = true, nozzleTemp = 210, bedTemp = 55) => {
+  const beginSlicing = useCallback((filename: string, startPrint = true, nozzleTemp = MATERIALS.PLA.nozzleTemp, bedTemp = MATERIALS.PLA.bedTemp) => {
     stopTracking();
     activeUploadIdRef.current = null;
     setSession({
@@ -308,8 +309,8 @@ export function usePrinterUpload(options: UsePrinterUploadOptions = {}) {
     verifyBeforeSend?: boolean;
   }): Promise<PrinterUploadJobStatus | null> => {
     const startPrint = params.startPrint !== false;
-    const nozzleTemp = params.nozzleTemp ?? 210;
-    const bedTemp = params.bedTemp ?? 55;
+    const nozzleTemp = params.nozzleTemp ?? MATERIALS.PLA.nozzleTemp;
+    const bedTemp = params.bedTemp ?? MATERIALS.PLA.bedTemp;
     const clientRequestId = params.clientRequestId || createClientRequestId();
 
     setSession({

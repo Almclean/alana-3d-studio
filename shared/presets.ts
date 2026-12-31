@@ -29,7 +29,7 @@ export const MATERIALS: Record<MaterialId, MaterialSpec> = {
   PLA: {
     id: 'PLA',
     label: 'PLA (Best for Kids)',
-    nozzleTemp: 210,
+    nozzleTemp: 205,
     bedTemp: 55,
     fanPercent: 100,
     maxPrintSpeed: 150,

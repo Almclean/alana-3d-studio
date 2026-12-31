@@ -97,6 +97,17 @@ All keys are stored locally in `data/settings.json` (git-ignored — never commi
 - **Gemini (`GEMINI_API_KEY`)** or **OpenAI (`OPENAI_API_KEY`)** — upgrades the AI Idea Maker, Voxel AI, and Doodle AI to open-ended LLM 3D scene composition.
 - **Meshy (`MESHY_API_KEY`)** or **Tripo (`TRIPO_API_KEY`)** — unlocks sculpted Text-to-3D organic meshes.
 
+## Built-in slicer on the Tina 2 Plus v3
+
+In **Grown-ups → Slicer & Layers**, turn on **Supports** for models with steep overhangs. Supports and **Extra Grip Brim** remain separate options, both off by default. Re-slice a model to use the changes below. Previously saved G-code keeps its original toolpaths and temperatures.
+
+- **Supports** use a closed 0.48 mm perimeter with ribs spaced 1.44 mm apart, alternating X and Y on successive layers. The slicer skips tiny isolated overhangs and builds posts at least 2.4 mm across, including the bead. It slows supports to at most 55 mm/s and uses the normal first-layer speed on the bed.
+- **Support feet** spread up to 1.44 mm on each side where there is room. The bed pad is solid even with Extra Grip Brim off. A support can also start on a solid part of the model. Side clearance and a vertical release gap of about 0.2 mm help the supports peel off. At Balanced quality this leaves one empty layer at each part contact.
+- **Travel** of 1 mm or more retracts 1.5 mm of filament at 35 mm/s and restores the same amount before extrusion resumes. The slicer prefers nearby ends of skin, infill and support lines to reduce trips across open air. It adds no Z-hop. A correction to polygon corners also keeps wall and skin paths from spiking out toward the bed edge.
+- **Balanced PLA** uses a 205 °C nozzle and 55 °C bed. The standard start sequence uses `M104 S150` during leveling, `M109 S205` for printing and `M107` for first-layer adhesion. Full cooling starts on the second layer (`;LAYER:1`, `M106 S255`). Quiet mode, other materials, explicit overrides and custom start/end scripts retain their own settings.
+
+Time estimates include the revised travel paths and retraction timing. They can be considerably shorter on models that previously generated stray wall and skin lines. Check **Slice & Preview Layers** before printing.
+
 ## Optional External Slicer
 
 The built-in Clipper2 slicer works out of the box with zero extra installs. If you install **PrusaSlicer** or **OrcaSlicer**, the studio automatically detects it and lets you toggle it inside **Grown-ups → Printer Setup**.
@@ -108,11 +119,12 @@ The built-in Clipper2 slicer works out of the box with zero extra installs. If y
 - Automatic `G29` 9-point bed leveling + front purge line + forward plate presentation at print end
 - Firmware-safe `.gcode` filenames capped at `20` ASCII characters before `.gcode`
 - Printable limits: nozzle max `245°C`, PEI bed max `80°C`, TPU capped at `40 mm/s`
-- Remember: 3D printer nozzles reach `210–235°C` — supervise younger makers and let the PEI plate cool before flexing prints off!
+- The standard material profiles heat the nozzle to `205–235°C`. Supervise younger makers and let the PEI plate cool before flexing prints off!
 
 ## Running Automated Tests
 
 ```bash
+npm run build
 npm test
 ```
 

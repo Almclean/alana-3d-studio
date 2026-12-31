@@ -1,5 +1,6 @@
 import {
   Clipper,
+  ClipperOffset,
   EndType,
   FillRule,
   JoinType,
@@ -15,6 +16,7 @@ import {
 } from '../../../shared/types.js';
 import { MATERIALS } from '../../../shared/presets.js';
 import { buildEndGcode, buildGcodeHeader, buildStartGcode } from '../config/tina2PlusProfile.js';
+import { buildSupportFootprints, supportPaths, SUPPORT_WIDTH } from './supports.js';
 import { validateSliceSettings } from './slicerErrors.js';
 import { computeMeshStats, getMeshBounds, validateMesh, type ParsedMesh } from './stlParser.js';
 
@@ -22,11 +24,10 @@ const SCALE = 1000; // mm -> microns (integer precision for Clipper2)
 const MAX_CLIPPER_COORD = 1e11; // safe integer bound well below Number.MAX_SAFE_INTEGER
 const MAX_LAYERS = 2000;
 const MAX_HATCH_LINES = 4000;
+const RETRACTION_MM = 1.5;
+const RETRACTION_SPEED = 35; // mm/s
+const MIN_RETRACT_TRAVEL = 1; // mm
 const FILAMENT_AREA_MM2 = Math.PI * Math.pow(TINA2_PLUS_SPECS.filamentDiameter / 2, 2);
-
-const SUP_CELL_MM = 0.5;
-const SUP_GW = Math.round(TINA2_PLUS_SPECS.bedX / SUP_CELL_MM); // 200
-const SUP_GH = Math.round(TINA2_PLUS_SPECS.bedY / SUP_CELL_MM); // 220
 
 /**
  * Sanitize a closed integer polygon before or after Clipper2 operations.
@@ -158,7 +159,19 @@ export function safeInflatePaths(
   if (!Number.isFinite(delta)) return [];
   const cleanIn = sanitizePaths64(paths, minAbsArea);
   if (cleanIn.length === 0) return [];
-  return sanitizePaths64(Clipper.InflatePaths(cleanIn, delta, joinType, endType, miterLimit), minAbsArea);
+  const offset = new ClipperOffset(miterLimit);
+  // clipper2-js 1.2.4 passes the last edge as the previous edge at
+  // *every* corner. The resulting spikes can run through supports and
+  // all the way to the bed edge. Correct only this local polygon offset.
+  if (endType === EndType.Polygon && typeof offset['offsetPoint'] === 'function') {
+    const corner = offset['offsetPoint'].bind(offset);
+    offset['offsetPoint'] = (group: unknown, path: Path64, i: number) =>
+      corner(group, path, i, i === 0 ? path.length - 1 : i - 1);
+  }
+  offset.addPaths(cleanIn, joinType, endType);
+  const solution: Paths64 = [];
+  offset.execute(delta, solution);
+  return sanitizePaths64(solution, minAbsArea);
 }
 
 interface Pt2 {
@@ -170,13 +183,6 @@ interface Seg2 {
   a: Pt2;
   b: Pt2;
   used: boolean;
-}
-
-interface GridBounds {
-  minR: number;
-  maxR: number;
-  minC: number;
-  maxC: number;
 }
 
 function quantizeKey(x: number, y: number): string {
@@ -396,190 +402,6 @@ function generateHatchLines(region: Paths64, spacingMm: number, angleDeg: number
   return out;
 }
 
-function rasterizePolysToGrid(polys: Paths64, grid: Uint8Array): GridBounds | null {
-  grid.fill(0);
-  if (polys.length === 0) return null;
-
-  let yMinMm = Infinity;
-  let yMaxMm = -Infinity;
-  const edges: number[] = [];
-
-  for (const path of polys) {
-    const n = path.length;
-    if (n < 3) continue;
-    for (let i = 0; i < n; i++) {
-      const a = path[i];
-      const b = path[(i + 1) % n];
-      const ax = a.x / SCALE;
-      const ay = a.y / SCALE;
-      const bx = b.x / SCALE;
-      const by = b.y / SCALE;
-      if (ay < yMinMm) yMinMm = ay;
-      if (ay > yMaxMm) yMaxMm = ay;
-      if (ay !== by) {
-        if (ay < by) edges.push(ax, ay, bx, by);
-        else edges.push(bx, by, ax, ay);
-      }
-    }
-  }
-
-  if (edges.length === 0 || !Number.isFinite(yMinMm)) return null;
-  const rStart = Math.max(0, Math.ceil(yMinMm / SUP_CELL_MM - 0.5));
-  const rEnd = Math.min(SUP_GH - 1, Math.floor(yMaxMm / SUP_CELL_MM - 0.5));
-  if (rEnd < rStart) return null;
-
-  const rowCrossings: number[][] = Array.from({ length: rEnd - rStart + 1 }, () => []);
-  for (let e = 0; e < edges.length; e += 4) {
-    const x0 = edges[e];
-    const y0 = edges[e + 1];
-    const x1 = edges[e + 2];
-    const y1 = edges[e + 3];
-    const i0 = Math.max(rStart, Math.ceil(y0 / SUP_CELL_MM - 0.5));
-    const i1 = Math.min(rEnd, Math.ceil(y1 / SUP_CELL_MM - 0.5) - 1);
-    if (i1 < i0) continue;
-    const slope = (x1 - x0) / (y1 - y0);
-    for (let r = i0; r <= i1; r++) {
-      const y = (r + 0.5) * SUP_CELL_MM;
-      if (y >= y0 && y < y1) {
-        rowCrossings[r - rStart].push(x0 + (y - y0) * slope);
-      }
-    }
-  }
-
-  let minR = SUP_GH;
-  let maxR = -1;
-  let minC = SUP_GW;
-  let maxC = -1;
-  for (let r = rStart; r <= rEnd; r++) {
-    const xs = rowCrossings[r - rStart];
-    if (xs.length < 2) continue;
-    xs.sort((a, b) => a - b);
-    const rowOff = r * SUP_GW;
-    for (let j = 0; j + 1 < xs.length; j += 2) {
-      const c0 = Math.max(0, Math.ceil(xs[j] / SUP_CELL_MM - 0.5));
-      const c1 = Math.min(SUP_GW - 1, Math.floor(xs[j + 1] / SUP_CELL_MM - 0.5));
-      if (c1 < c0) continue;
-      if (r < minR) minR = r;
-      if (r > maxR) maxR = r;
-      if (c0 < minC) minC = c0;
-      if (c1 > maxC) maxC = c1;
-      for (let c = c0; c <= c1; c++) grid[rowOff + c] = 1;
-    }
-  }
-  return maxR >= minR ? { minR, maxR, minC, maxC } : null;
-}
-
-function hasNeighborOccupied(grid: Uint8Array, r: number, c: number, radius: number): boolean {
-  const r0 = Math.max(0, r - radius);
-  const r1 = Math.min(SUP_GH - 1, r + radius);
-  const c0 = Math.max(0, c - radius);
-  const c1 = Math.min(SUP_GW - 1, c + radius);
-  for (let rr = r0; rr <= r1; rr++) {
-    const off = rr * SUP_GW;
-    for (let cc = c0; cc <= c1; cc++) {
-      if (grid[off + cc]) return true;
-    }
-  }
-  return false;
-}
-
-function buildSupportSegments(slicePolys: Paths64[]): Array<Array<[Pt2, Pt2]>> {
-  const n = slicePolys.length;
-  const out: Array<Array<[Pt2, Pt2]>> = Array.from({ length: n }, () => []);
-  if (n <= 2) return out;
-
-  const downMask = new Uint8Array(SUP_GW * SUP_GH);
-  let maskBounds: GridBounds | null = null;
-  let currGrid = new Uint8Array(SUP_GW * SUP_GH);
-  let prevGrid = new Uint8Array(SUP_GW * SUP_GH);
-
-  let currBounds = rasterizePolysToGrid(slicePolys[n - 1], currGrid);
-
-  for (let k = n - 1; k >= 1; k--) {
-    const prevBounds = rasterizePolysToGrid(slicePolys[k - 1], prevGrid);
-
-    if (k >= 2 && currBounds) {
-      for (let r = currBounds.minR; r <= currBounds.maxR; r++) {
-        const off = r * SUP_GW;
-        for (let c = currBounds.minC; c <= currBounds.maxC; c++) {
-          if (!currGrid[off + c]) continue;
-          if (!hasNeighborOccupied(prevGrid, r, c, 1)) {
-            downMask[off + c] = 1;
-            if (!maskBounds) {
-              maskBounds = { minR: r, maxR: r, minC: c, maxC: c };
-            } else {
-              if (r < maskBounds.minR) maskBounds.minR = r;
-              if (r > maskBounds.maxR) maskBounds.maxR = r;
-              if (c < maskBounds.minC) maskBounds.minC = c;
-              if (c > maskBounds.maxC) maskBounds.maxC = c;
-            }
-          }
-        }
-      }
-    }
-
-    if (maskBounds) {
-      const layerIdx = k - 1;
-      const segs: Array<[Pt2, Pt2]> = [];
-      const horizontal = (layerIdx % 2) === 0;
-      const hasPrev = Boolean(prevBounds);
-      let lineNum = 0;
-
-      if (horizontal) {
-        const rStart = maskBounds.minR + ((4 - (maskBounds.minR % 4)) % 4);
-        for (let r = rStart; r <= maskBounds.maxR; r += 4) {
-          const off = r * SUP_GW;
-          const yMm = (r + 0.5) * SUP_CELL_MM;
-          const runs: Array<[number, number]> = [];
-          let c = maskBounds.minC;
-          while (c <= maskBounds.maxC) {
-            while (c <= maskBounds.maxC && (!downMask[off + c] || (hasPrev && hasNeighborOccupied(prevGrid, r, c, 2)))) c++;
-            const startC = c;
-            while (c <= maskBounds.maxC && downMask[off + c] && !(hasPrev && hasNeighborOccupied(prevGrid, r, c, 2))) c++;
-            if (c - startC >= 2) runs.push([startC, c - 1]);
-          }
-          const rev = (lineNum++ & 1) === 1;
-          if (rev) runs.reverse();
-          for (const [c0, c1] of runs) {
-            const x0 = (c0 + 0.5) * SUP_CELL_MM;
-            const x1 = (c1 + 0.5) * SUP_CELL_MM;
-            segs.push(rev ? [{ x: x1, y: yMm }, { x: x0, y: yMm }] : [{ x: x0, y: yMm }, { x: x1, y: yMm }]);
-          }
-        }
-      } else {
-        const cStart = maskBounds.minC + ((4 - (maskBounds.minC % 4)) % 4);
-        for (let c = cStart; c <= maskBounds.maxC; c += 4) {
-          const xMm = (c + 0.5) * SUP_CELL_MM;
-          const runs: Array<[number, number]> = [];
-          let r = maskBounds.minR;
-          while (r <= maskBounds.maxR) {
-            while (r <= maskBounds.maxR && (!downMask[r * SUP_GW + c] || (hasPrev && hasNeighborOccupied(prevGrid, r, c, 2)))) r++;
-            const startR = r;
-            while (r <= maskBounds.maxR && downMask[r * SUP_GW + c] && !(hasPrev && hasNeighborOccupied(prevGrid, r, c, 2))) r++;
-            if (r - startR >= 2) runs.push([startR, r - 1]);
-          }
-          const rev = (lineNum++ & 1) === 1;
-          if (rev) runs.reverse();
-          for (const [r0, r1] of runs) {
-            const y0 = (r0 + 0.5) * SUP_CELL_MM;
-            const y1 = (r1 + 0.5) * SUP_CELL_MM;
-            segs.push(rev ? [{ x: xMm, y: y1 }, { x: xMm, y: y0 }] : [{ x: xMm, y: y0 }, { x: xMm, y: y1 }]);
-          }
-        }
-      }
-      out[layerIdx] = segs;
-    }
-
-    // Reuse previous layer's rasterized bitmap on the next iteration
-    const tmp = currGrid;
-    currGrid = prevGrid;
-    prevGrid = tmp;
-    currBounds = prevBounds;
-  }
-
-  return out;
-}
-
 function calcTrapezoidTimeSec(distMm: number, speedMmS: number, accelMmS2: number): number {
   if (distMm <= 1e-4) return 0;
   const v = Math.max(5, speedMmS);
@@ -590,11 +412,9 @@ function calcTrapezoidTimeSec(distMm: number, speedMmS: number, accelMmS2: numbe
   return 2 * Math.sqrt(distMm / accelMmS2);
 }
 
-function clampBedX(x: number): number {
-  return Math.max(0.5, Math.min(TINA2_PLUS_SPECS.bedX - 0.5, x));
-}
-function clampBedY(y: number): number {
-  return Math.max(0.5, Math.min(TINA2_PLUS_SPECS.bedY - 0.5, y));
+// Calculate distances and extrusion from the coordinates sent to Marlin.
+function bedCoordinate(mm: number, limit: number): number {
+  return Math.round(Math.max(0.5, Math.min(limit - 0.5, mm)) * 100) / 100;
 }
 
 export interface BuiltinSliceOutput {
@@ -667,10 +487,10 @@ export function sliceWithBuiltin(
   // Phase 1: Extract fused slice polygons per layer
   const slicePolys: Paths64[] = zLevels.map((z, k) => sliceTrianglesAtZ(pos, layerBins[k], z));
 
-  // Phase 2: Fast 0.5mm 2D bitmap support columns projected downward (1-layer Z gap)
-  const supportSegs: Array<Array<[Pt2, Pt2]>> = settings.supports && zLevels.length > 2
-    ? buildSupportSegments(slicePolys)
-    : zLevels.map(() => []);
+  // Phase 2: Project supports down to the bed or a supporting surface.
+  const footprints = settings.supports && zLevels.length > 2
+    ? buildSupportFootprints(slicePolys, layerH, SCALE)
+    : [];
 
   // Phase 3: Emit Marlin G-code + Preview segments + Motion-profile time estimate
   const bodyLines: string[] = [`;LAYER_COUNT:${zLevels.length}`];
@@ -684,6 +504,7 @@ export function sliceWithBuiltin(
   let totalTimeSec = 110; // Preheat + G29 9-point auto-leveling overhead
   const accelPrint = 1800;
   const accelTravel = 2800;
+  const retractSeconds = calcTrapezoidTimeSec(RETRACTION_MM, RETRACTION_SPEED, accelPrint);
   const printSpeedBase = Math.max(20, Math.min(180, settings.printSpeed));
   const travelSpeed = Math.max(80, Math.min(250, settings.travelSpeed));
   const outerWallSpeed = Math.max(20, printSpeedBase * 0.68);
@@ -693,21 +514,24 @@ export function sliceWithBuiltin(
   const topSolidLayers = 4;
   const previewStride = Math.max(1, Math.ceil(zLevels.length / 200));
 
-  const moveTravel = (tx: number, ty: number, tz?: number) => {
-    const x = clampBedX(tx);
-    const y = clampBedY(ty);
+  const moveTravel = (tx: number, ty: number, tz: number) => {
+    const x = bedCoordinate(tx, TINA2_PLUS_SPECS.bedX);
+    const y = bedCoordinate(ty, TINA2_PLUS_SPECS.bedY);
     const dist = Math.hypot(x - curX, y - curY);
-    if (dist > 2.5 && !retracted) {
-      totalE -= 3.0;
-      bodyLines.push(`G1 E${totalE.toFixed(4)} F1800`);
-      totalTimeSec += 0.22;
+    const changeZ = Math.abs(tz - curZ) > 0.001;
+    if (!changeZ && dist <= 0.02) return;
+    // M82: keep deposited filament monotonic and restore the exact E
+    // coordinate before printing, even across consecutive travel moves.
+    if (!retracted && dist >= MIN_RETRACT_TRAVEL - 1e-9) {
+      bodyLines.push(`G1 E${(totalE - RETRACTION_MM).toFixed(4)} F${RETRACTION_SPEED * 60}`);
+      totalTimeSec += retractSeconds;
       retracted = true;
     }
-    if (tz !== undefined && Math.abs(tz - curZ) > 0.001) {
+    if (changeZ) {
       bodyLines.push(`G0 F${Math.round(travelSpeed * 60)} X${x.toFixed(2)} Y${y.toFixed(2)} Z${tz.toFixed(2)}`);
       totalTimeSec += Math.abs(tz - curZ) / 5;
       curZ = tz;
-    } else if (dist > 0.02) {
+    } else {
       bodyLines.push(`G0 F${Math.round(travelSpeed * 60)} X${x.toFixed(2)} Y${y.toFixed(2)}`);
     }
     totalTimeSec += calcTrapezoidTimeSec(dist, travelSpeed, accelTravel) * 1.05;
@@ -715,18 +539,19 @@ export function sliceWithBuiltin(
     curY = y;
   };
 
-  const emitExtrude = (tx: number, ty: number, speedMmS: number, layerThick: number, previewBucket: number[] | null) => {
-    const x = clampBedX(tx);
-    const y = clampBedY(ty);
+  const emitExtrude = (
+    tx: number, ty: number, speedMmS: number, layerThick: number, previewBucket: number[] | null, width = lineWidth,
+  ) => {
+    const x = bedCoordinate(tx, TINA2_PLUS_SPECS.bedX);
+    const y = bedCoordinate(ty, TINA2_PLUS_SPECS.bedY);
     const dist = Math.hypot(x - curX, y - curY);
     if (dist < 0.03) return;
     if (retracted) {
-      totalE += 3.0;
-      bodyLines.push(`G1 E${totalE.toFixed(4)} F1800`);
-      totalTimeSec += 0.22;
+      bodyLines.push(`G1 E${totalE.toFixed(4)} F${RETRACTION_SPEED * 60}`);
+      totalTimeSec += retractSeconds;
       retracted = false;
     }
-    const extrudeMm = (dist * layerThick * lineWidth) / FILAMENT_AREA_MM2;
+    const extrudeMm = (dist * layerThick * width) / FILAMENT_AREA_MM2;
     totalE += extrudeMm;
     bodyLines.push(`G1 F${Math.round(speedMmS * 60)} X${x.toFixed(2)} Y${y.toFixed(2)} E${totalE.toFixed(4)}`);
     totalTimeSec += calcTrapezoidTimeSec(dist, speedMmS, accelPrint) * 1.12;
@@ -735,6 +560,31 @@ export function sliceWithBuiltin(
     }
     curX = x;
     curY = y;
+  };
+
+  // Finish nearby hatch strokes on the same island before jumping a gap.
+  // Limit the search window on complex layers with many short segments.
+  const emitHatch = (
+    lines: Array<[Pt2, Pt2]>, z: number, speed: number, h: number, bucket: number[] | null, width = lineWidth,
+  ) => {
+    for (let i = 0; i < lines.length; i++) {
+      let best = i, end = 0, bestDist = Infinity;
+      for (let j = i; j < Math.min(lines.length, i + 128); j++) {
+        for (let e = 0; e < 2; e++) {
+          const p = lines[j][e];
+          const dist = (p.x - curX) ** 2 + (p.y - curY) ** 2;
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = j;
+            end = e;
+          }
+        }
+      }
+      [lines[i], lines[best]] = [lines[best], lines[i]];
+      const seg = lines[i];
+      moveTravel(seg[end].x, seg[end].y, z);
+      emitExtrude(seg[1 - end].x, seg[1 - end].y, speed, h, bucket, width);
+    }
   };
 
   for (let k = 0; k < zLevels.length; k++) {
@@ -753,42 +603,36 @@ export function sliceWithBuiltin(
       bodyLines.push(`M106 S${fanPwm}`);
     }
 
-    // Layer 0 Brim or Skirt
-    if (k === 0 && polys.length > 0) {
+    const footprint = footprints[k];
+    const support = footprint && supportPaths(footprint, k);
+
+    // Keep the skirt (or optional model brim) outside the support pads.
+    if (k === 0 && (polys.length || support)) {
       bodyLines.push(';TYPE:SKIRT');
       const brimBucket = pLayer ? pLayer.brim : null;
-      if (settings.brim) {
-        for (let b = 6; b >= 1; b--) {
-          const brimPolys = safeInflatePaths(polys, Math.round(b * lineWidth * SCALE), JoinType.Round, EndType.Polygon, 2.0);
-          for (const path of brimPolys) {
-            if (path.length < 3) continue;
-            moveTravel(path[0].x / SCALE, path[0].y / SCALE, z);
-            for (let p = 1; p < path.length; p++) emitExtrude(path[p].x / SCALE, path[p].y / SCALE, firstLayerSpeed, h, brimBucket);
-            emitExtrude(path[0].x / SCALE, path[0].y / SCALE, firstLayerSpeed, h, brimBucket);
-          }
-        }
-      } else {
-        for (let s = 1; s >= 0; s--) {
-          const skirtPolys = safeInflatePaths(polys, Math.round((3.0 + s * lineWidth * 1.1) * SCALE), JoinType.Round, EndType.Polygon, 2.0);
-          for (const path of skirtPolys) {
-            if (path.length < 3) continue;
-            moveTravel(path[0].x / SCALE, path[0].y / SCALE, z);
-            for (let p = 1; p < path.length; p++) emitExtrude(path[p].x / SCALE, path[p].y / SCALE, firstLayerSpeed, h, brimBucket);
-            emitExtrude(path[0].x / SCALE, path[0].y / SCALE, firstLayerSpeed, h, brimBucket);
-          }
+      const pads = support?.walls.map(loop => loop.map(p => new Point64(p.x * SCALE, p.y * SCALE)));
+      const outline = pads ? safeUnion(polys, pads, FillRule.NonZero) : polys;
+      for (let ring = settings.brim ? 6 : 2; ring >= 1; ring--) {
+        const distance = settings.brim ? ring * lineWidth : 3 + (ring - 1) * lineWidth * 1.1;
+        const paths = safeInflatePaths(outline, Math.round(distance * SCALE), JoinType.Round, EndType.Polygon);
+        for (const path of paths) {
+          moveTravel(path[0].x / SCALE, path[0].y / SCALE, z);
+          for (let p = 1; p < path.length; p++) emitExtrude(path[p].x / SCALE, path[p].y / SCALE, firstLayerSpeed, h, brimBucket);
+          emitExtrude(path[0].x / SCALE, path[0].y / SCALE, firstLayerSpeed, h, brimBucket);
         }
       }
     }
 
-    // Optional supports (generated directly in mm from bitmap grid)
-    if (supportSegs[k].length > 0) {
+    if (support) {
       bodyLines.push(';TYPE:SUPPORT');
       const supBucket = pLayer ? pLayer.support : null;
-      const supSpeed = k === 0 ? firstLayerSpeed : innerWallSpeed;
-      for (const seg of supportSegs[k]) {
-        moveTravel(seg[0].x, seg[0].y, z);
-        emitExtrude(seg[1].x, seg[1].y, supSpeed, h, supBucket);
+      const supSpeed = k === 0 ? firstLayerSpeed : Math.min(innerWallSpeed, 55);
+      const { walls, ribs } = support;
+      for (const loop of walls) {
+        moveTravel(loop[0].x, loop[0].y, z);
+        for (let i = 1; i < loop.length; i++) emitExtrude(loop[i].x, loop[i].y, supSpeed, h, supBucket, SUPPORT_WIDTH);
       }
+      emitHatch(ribs, z, supSpeed, h, supBucket, SUPPORT_WIDTH);
     }
 
     // Walls (inner first, outer last for clean glossy surface)
@@ -851,10 +695,7 @@ export function sliceWithBuiltin(
           const skinAngle = k % 2 === 0 ? 45 : -45;
           const skinSpeed = k === 0 ? firstLayerSpeed : Math.max(25, printSpeedBase * 0.85);
           const skinLines = generateHatchLines(solidRegion, lineWidth * 0.98, skinAngle);
-          for (const seg of skinLines) {
-            moveTravel(seg[0].x, seg[0].y, z);
-            emitExtrude(seg[1].x, seg[1].y, skinSpeed, h, infillBucket);
-          }
+          emitHatch(skinLines, z, skinSpeed, h, infillBucket);
         }
 
         if (sparseRegion.length > 0 && settings.infillDensity > 0) {
@@ -863,10 +704,7 @@ export function sliceWithBuiltin(
           const fillAngle = k % 2 === 0 ? 45 : -45;
           const fillSpeed = Math.max(30, printSpeedBase);
           const fillLines = generateHatchLines(sparseRegion, Math.min(18, spacing), fillAngle);
-          for (const seg of fillLines) {
-            moveTravel(seg[0].x, seg[0].y, z);
-            emitExtrude(seg[1].x, seg[1].y, fillSpeed, h, infillBucket);
-          }
+          emitHatch(fillLines, z, fillSpeed, h, infillBucket);
         }
       }
     }
@@ -893,11 +731,11 @@ export function sliceWithBuiltin(
     estimatedSeconds: totalTimeSec,
     filamentMm,
     layerHeight: layerH,
-    minX: clampBedX(bounds.minX),
-    minY: clampBedY(bounds.minY),
+    minX: bedCoordinate(bounds.minX, TINA2_PLUS_SPECS.bedX),
+    minY: bedCoordinate(bounds.minY, TINA2_PLUS_SPECS.bedY),
     minZ: firstLayerH,
-    maxX: clampBedX(bounds.maxX),
-    maxY: clampBedY(bounds.maxY),
+    maxX: bedCoordinate(bounds.maxX, TINA2_PLUS_SPECS.bedX),
+    maxY: bedCoordinate(bounds.maxY, TINA2_PLUS_SPECS.bedY),
     maxZ: zLevels[zLevels.length - 1],
     machineType: options.machineType,
     material: settings.material,

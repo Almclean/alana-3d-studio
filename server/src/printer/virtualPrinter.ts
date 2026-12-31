@@ -1,3 +1,4 @@
+import { MATERIALS } from '../../../shared/presets.js';
 import type { PrinterStateText, PrinterStatus } from '../../../shared/types.js';
 
 interface SimState {
@@ -106,7 +107,7 @@ export function getVirtualPrinterStatus(): PrinterStatus {
   };
 }
 
-export function startVirtualPrint(filename: string, estimatedSeconds: number, nozzleTemp = 210, bedTemp = 55): void {
+export function startVirtualPrint(filename: string, estimatedSeconds: number, nozzleTemp = MATERIALS.PLA.nozzleTemp, bedTemp = MATERIALS.PLA.bedTemp): void {
   sim.fileName = filename;
   sim.estimatedTotalSeconds = Math.max(120, Math.round(estimatedSeconds));
   sim.nozzleTarget = nozzleTemp;
@@ -142,9 +143,9 @@ export function commandVirtualPrinter(cmd: 'pause' | 'resume' | 'cancel' | 'home
       sim.message = 'Homed X, Y, Z to origin';
     }
   } else if (cmd === 'preheat') {
-    sim.nozzleTarget = 210;
-    sim.bedTarget = 55;
-    sim.message = 'Preheating for PLA (210°C / 55°C)';
+    sim.nozzleTarget = MATERIALS.PLA.nozzleTemp;
+    sim.bedTarget = MATERIALS.PLA.bedTemp;
+    sim.message = `Preheating for PLA (${sim.nozzleTarget}°C / ${sim.bedTarget}°C)`;
   } else if (cmd === 'cooldown') {
     sim.nozzleTarget = 0;
     sim.bedTarget = 0;

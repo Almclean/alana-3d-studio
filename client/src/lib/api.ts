@@ -1,3 +1,4 @@
+import { MATERIALS } from '@shared/presets';
 import type {
   AiGenerateResponse,
   AiGenJobStatus,
@@ -149,7 +150,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ host, port, apiKey }),
     }),
-  sendToPrinter: (jobId: string, startPrint = true, nozzleTemp = 210, bedTemp = 55) =>
+  sendToPrinter: (jobId: string, startPrint = true, nozzleTemp = MATERIALS.PLA.nozzleTemp, bedTemp = MATERIALS.PLA.bedTemp) =>
     jsonFetch<{ ok: boolean; mode: string; message: string; status: PrinterStatus }>('/api/printer/send', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -158,8 +159,8 @@ export const api = {
   startPrinterUpload: (
     jobId: string,
     startPrint = true,
-    nozzleTemp = 210,
-    bedTemp = 55,
+    nozzleTemp = MATERIALS.PLA.nozzleTemp,
+    bedTemp = MATERIALS.PLA.bedTemp,
     retryOfUploadId?: string,
     opts?: { clientRequestId?: string; verifyBeforeSend?: boolean },
   ) =>

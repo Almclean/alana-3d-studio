@@ -447,8 +447,8 @@ export function createApiRouter(
         {
           jobId: String(req.body?.jobId || ''),
           startPrint: req.body?.startPrint !== false,
-          nozzleTemp: Number(req.body?.nozzleTemp || 210),
-          bedTemp: Number(req.body?.bedTemp || 55),
+          nozzleTemp: Number(req.body?.nozzleTemp || MATERIALS.PLA.nozzleTemp),
+          bedTemp: Number(req.body?.bedTemp || MATERIALS.PLA.bedTemp),
           retryOfUploadId: typeof req.body?.retryOfUploadId === 'string' ? req.body.retryOfUploadId : undefined,
           clientRequestId: typeof req.body?.clientRequestId === 'string' ? req.body.clientRequestId : undefined,
           verifyBeforeSend: req.body?.verifyBeforeSend === true,
@@ -578,8 +578,8 @@ export function createApiRouter(
         {
           jobId: String(req.body?.jobId || ''),
           startPrint: req.body?.startPrint !== false,
-          nozzleTemp: Number(req.body?.nozzleTemp || 210),
-          bedTemp: Number(req.body?.bedTemp || 55),
+          nozzleTemp: Number(req.body?.nozzleTemp || MATERIALS.PLA.nozzleTemp),
+          bedTemp: Number(req.body?.bedTemp || MATERIALS.PLA.bedTemp),
           retryOfUploadId: typeof req.body?.retryOfUploadId === 'string' ? req.body.retryOfUploadId : undefined,
         },
         options.uploadOptions,
@@ -628,7 +628,7 @@ export function createApiRouter(
       } else if (cmd === 'home') {
         await sendWifiPrintheadHome(s.printerHost, s.printerPort, s.printerApiKey);
       } else if (cmd === 'preheat') {
-        await sendWifiTemps(s.printerHost, s.printerPort, s.printerApiKey, 210, 55);
+        await sendWifiTemps(s.printerHost, s.printerPort, s.printerApiKey, MATERIALS.PLA.nozzleTemp, MATERIALS.PLA.bedTemp);
       } else if (cmd === 'cooldown') {
         await sendWifiTemps(s.printerHost, s.printerPort, s.printerApiKey, 0, 0);
       } else {
