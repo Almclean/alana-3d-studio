@@ -10,9 +10,24 @@ import type {
   GeminiTestResult,
   LibraryItem,
   PrinterStatus,
+  PrinterUploadJobStatus,
   SliceResult,
   SliceSettings,
 } from '@shared/types';
+
+export class ApiRequestError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly activeUploadId?: string;
+
+  constructor(message: string, status: number, opts?: { code?: string; activeUploadId?: string }) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = status;
+    this.code = opts?.code;
+    this.activeUploadId = opts?.activeUploadId;
+  }
+}
 
 function fallbackHttpError(status: number): string {
   if (status === 504) return 'Slicing took too long and timed out. Try a simpler model or coarser layer height.';
@@ -26,11 +41,15 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   if (!res.ok) {
     let msg = fallbackHttpError(res.status);
+    let code: string | undefined;
+    let activeUploadId: string | undefined;
     try {
       const err = await res.json();
       if (err?.error) msg = err.error;
+      if (typeof err?.code === 'string') code = err.code;
+      if (typeof err?.activeUploadId === 'string') activeUploadId = err.activeUploadId;
     } catch {}
-    throw new Error(msg);
+    throw new ApiRequestError(msg, res.status, { code, activeUploadId });
   }
   return res.json() as Promise<T>;
 }
@@ -135,6 +154,35 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ jobId, startPrint, nozzleTemp, bedTemp }),
+    }),
+  startPrinterUpload: (
+    jobId: string,
+    startPrint = true,
+    nozzleTemp = 210,
+    bedTemp = 55,
+    retryOfUploadId?: string,
+    opts?: { clientRequestId?: string; verifyBeforeSend?: boolean },
+  ) =>
+    jsonFetch<{ uploadId: string; upload: PrinterUploadJobStatus }>('/api/printer/uploads', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jobId,
+        startPrint,
+        nozzleTemp,
+        bedTemp,
+        retryOfUploadId,
+        clientRequestId: opts?.clientRequestId,
+        verifyBeforeSend: opts?.verifyBeforeSend,
+      }),
+    }),
+  getPrinterUpload: (uploadId: string) =>
+    jsonFetch<PrinterUploadJobStatus>(`/api/printer/uploads/${encodeURIComponent(uploadId)}`),
+  getActivePrinterUpload: () =>
+    jsonFetch<{ upload: PrinterUploadJobStatus | null }>('/api/printer/uploads/active'),
+  cancelPrinterUpload: (uploadId: string) =>
+    jsonFetch<PrinterUploadJobStatus>(`/api/printer/uploads/${encodeURIComponent(uploadId)}/cancel`, {
+      method: 'POST',
     }),
   sendPrinterCommand: (command: 'pause' | 'resume' | 'cancel' | 'home' | 'preheat' | 'cooldown') =>
     jsonFetch<{ ok: boolean; status: PrinterStatus }>('/api/printer/command', {

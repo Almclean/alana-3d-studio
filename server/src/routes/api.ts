@@ -20,13 +20,23 @@ import {
   discoverPrinters,
   getLanUrls,
   getWifiPrinterStatus,
+  PrinterUploadBusyError,
   sendWifiJobCommand,
   sendWifiPrintheadHome,
   sendWifiTemps,
   testWifiConnection,
-  uploadGcodeToWifiPrinter,
 } from '../printer/tinaWifiClient.js';
-import { commandVirtualPrinter, getVirtualPrinterStatus, startVirtualPrint } from '../printer/virtualPrinter.js';
+import {
+  cancelPrinterUpload,
+  getActivePrinterUpload,
+  getPrinterUpload,
+  startPrinterUpload,
+  subscribePrinterUpload,
+  UploadManagerError,
+  waitForPrinterUpload,
+  type PrinterUploadDefaults,
+} from '../printer/uploadManager.js';
+import { commandVirtualPrinter, getVirtualPrinterStatus } from '../printer/virtualPrinter.js';
 import { inspectSampleGcode } from '../slicer/gcodeAnalyzer.js';
 import {
   MAX_MODEL_FILE_BYTES,
@@ -40,6 +50,7 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX
 
 export interface ApiRouterOptions {
   sliceOptions?: Omit<SliceExecutionOptions, 'signal'>;
+  uploadOptions?: PrinterUploadDefaults;
 }
 
 export function createApiRouter(
@@ -430,38 +441,172 @@ export function createApiRouter(
     res.json(await testWifiConnection(host, port, apiKey));
   });
 
+  router.post('/printer/uploads', (req, res) => {
+    try {
+      const job = startPrinterUpload(
+        {
+          jobId: String(req.body?.jobId || ''),
+          startPrint: req.body?.startPrint !== false,
+          nozzleTemp: Number(req.body?.nozzleTemp || 210),
+          bedTemp: Number(req.body?.bedTemp || 55),
+          retryOfUploadId: typeof req.body?.retryOfUploadId === 'string' ? req.body.retryOfUploadId : undefined,
+          clientRequestId: typeof req.body?.clientRequestId === 'string' ? req.body.clientRequestId : undefined,
+          verifyBeforeSend: req.body?.verifyBeforeSend === true,
+        },
+        options.uploadOptions,
+      );
+      const isTerminal = job.phase === 'done' || job.phase === 'failed' || job.phase === 'cancelled';
+      res.status(isTerminal ? 200 : 202).json({ uploadId: job.uploadId, upload: job });
+    } catch (e) {
+      if (e instanceof PrinterUploadBusyError) {
+        res.status(409).json({ error: e.message, code: e.code, activeUploadId: e.activeUploadId });
+        return;
+      }
+      if (e instanceof UploadManagerError) {
+        res.status(e.statusCode).json({ error: e.message, code: e.code, activeUploadId: e.activeUploadId });
+        return;
+      }
+      const msg = e instanceof Error ? e.message : 'Failed to start printer upload';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  router.get('/printer/uploads/active', (_req, res) => {
+    res.json({ upload: getActivePrinterUpload() });
+  });
+
+  router.get('/printer/uploads/:uploadId', (req, res) => {
+    const job = getPrinterUpload(req.params.uploadId);
+    if (!job) {
+      res.status(404).json({ error: 'Printer upload job not found.' });
+      return;
+    }
+    res.json(job);
+  });
+
+  router.get('/printer/uploads/:uploadId/events', (req, res) => {
+    const uploadId = req.params.uploadId;
+    const current = getPrinterUpload(uploadId);
+    if (!current) {
+      res.status(404).json({ error: 'Printer upload job not found.' });
+      return;
+    }
+
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const isTerminal = (phase: string) => phase === 'done' || phase === 'failed' || phase === 'cancelled';
+
+    let closed = false;
+    let unsubscribe: (() => void) | null = null;
+    let heartbeat: ReturnType<typeof setInterval> | null = null;
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (unsubscribe) {
+        unsubscribe();
+        unsubscribe = null;
+      }
+      if (heartbeat) {
+        clearInterval(heartbeat);
+        heartbeat = null;
+      }
+    };
+
+    const writeSnapshot = (snap: typeof current) => {
+      if (closed || res.writableEnded) return;
+      res.write(`event: progress\ndata: ${JSON.stringify(snap)}\n\n`);
+      if (isTerminal(snap.phase)) {
+        cleanup();
+        res.end();
+      }
+    };
+
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+
+    if (isTerminal(current.phase)) {
+      writeSnapshot(current);
+      return;
+    }
+
+    unsubscribe = subscribePrinterUpload(uploadId, (snap) => {
+      writeSnapshot(snap);
+    });
+
+    // Send latest state after subscribing so no transition between lookup and subscribe is missed.
+    const latest = getPrinterUpload(uploadId) ?? current;
+    writeSnapshot(latest);
+
+    if (!closed) {
+      heartbeat = setInterval(() => {
+        if (closed || res.writableEnded) {
+          cleanup();
+          return;
+        }
+        res.write(': ping\n\n');
+      }, 5000);
+      heartbeat.unref();
+    }
+  });
+
+  router.post('/printer/uploads/:uploadId/cancel', (req, res) => {
+    try {
+      const job = cancelPrinterUpload(req.params.uploadId);
+      if (!job) {
+        res.status(404).json({ error: 'Printer upload job not found.' });
+        return;
+      }
+      res.json(job);
+    } catch (e) {
+      if (e instanceof UploadManagerError) {
+        res.status(e.statusCode).json({ error: e.message, code: e.code });
+        return;
+      }
+      res.status(500).json({ error: e instanceof Error ? e.message : 'Failed to cancel upload.' });
+    }
+  });
+
   router.post('/printer/send', async (req, res) => {
     try {
-      const jobId = String(req.body?.jobId || '');
-      const startPrint = req.body?.startPrint !== false;
-      const nozzleTemp = Number(req.body?.nozzleTemp || 210);
-      const bedTemp = Number(req.body?.bedTemp || 55);
-      const found = getJobGcode(jobId);
-      if (!found) { res.status(404).json({ error: 'Sliced job not found — slice the model first!' }); return; }
-
-      const s = loadSettings();
-      if (s.printerMode === 'virtual') {
-        startVirtualPrint(found.meta.filename, found.meta.estimatedSeconds, nozzleTemp, bedTemp);
-        res.json({ ok: true, mode: 'virtual', message: `Started virtual print of ${found.meta.filename}!`, status: getVirtualPrinterStatus() });
-        return;
-      }
-
-      if (!s.printerHost) {
-        res.status(400).json({ error: 'No printer IP configured yet. Open Settings or switch to Virtual Printer Demo Mode.' });
-        return;
-      }
-
-      const result = await uploadGcodeToWifiPrinter(
-        s.printerHost,
-        s.printerPort,
-        s.printerApiKey,
-        found.meta.filename,
-        found.gcode,
-        startPrint,
+      const started = startPrinterUpload(
+        {
+          jobId: String(req.body?.jobId || ''),
+          startPrint: req.body?.startPrint !== false,
+          nozzleTemp: Number(req.body?.nozzleTemp || 210),
+          bedTemp: Number(req.body?.bedTemp || 55),
+          retryOfUploadId: typeof req.body?.retryOfUploadId === 'string' ? req.body.retryOfUploadId : undefined,
+        },
+        options.uploadOptions,
       );
-      const status = await getWifiPrinterStatus(s.printerHost, s.printerPort, s.printerApiKey);
-      res.json({ ...result, mode: 'wifi', status });
+      const finished = await waitForPrinterUpload(started.uploadId);
+      const status =
+        finished.printerStatus ??
+        (finished.mode === 'virtual'
+          ? getVirtualPrinterStatus()
+          : await getWifiPrinterStatus(loadSettings().printerHost, loadSettings().printerPort, loadSettings().printerApiKey));
+      res.json({
+        ok: true,
+        mode: finished.mode,
+        message: finished.message || 'Sent to printer!',
+        status,
+        uploadId: finished.uploadId,
+        alreadyPrinting: finished.alreadyPrinting,
+      });
     } catch (e) {
+      if (e instanceof PrinterUploadBusyError) {
+        res.status(409).json({ error: e.message, code: e.code, activeUploadId: e.activeUploadId });
+        return;
+      }
+      if (e instanceof UploadManagerError) {
+        res.status(e.statusCode).json({ error: e.message, code: e.code });
+        return;
+      }
       const msg = e instanceof Error ? e.message : 'Failed to send print to Tina 2 Plus';
       console.error('[api/printer/send]', msg);
       res.status(502).json({ error: msg });

@@ -34,6 +34,8 @@ import { Viewport3D } from './components/Viewport3D';
 import { SettingsDialog } from './components/SettingsDialog';
 import { IpadQrDialog } from './components/IpadQrDialog';
 import { ConfirmDialog } from './components/ConfirmDialog';
+import { UploadProgressDialog } from './components/UploadProgressDialog';
+import { usePrinterUpload } from './lib/usePrinterUpload';
 
 type MainTab = 'ai' | 'create' | 'library';
 type CreatorSubTab = 'nameplate' | 'voxel' | 'doodle' | 'toys';
@@ -89,7 +91,6 @@ export function App() {
   const [viewMode, setViewMode] = useState<'solid' | 'layers'>('solid');
   const [slicing, setSlicing] = useState(false);
   const sliceAbortRef = useRef<AbortController | null>(null);
-  const [sending, setSending] = useState(false);
   const sendingRef = useRef(false);
   const [printerError, setPrinterError] = useState<string | null>(null);
 
@@ -120,6 +121,29 @@ export function App() {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, timeoutMs);
   }, []);
+
+  const upload = usePrinterUpload({
+    onTerminal: (job) => {
+      if (job.printerStatus) {
+        setPrinterStatus(job.printerStatus);
+      }
+      if (job.phase === 'done') {
+        setPrinterError(null);
+        pushToast(job.message || `Sent ${job.filename} to Tina 2 Plus v3!`, 'success');
+      } else if (job.phase === 'failed') {
+        const msg = job.error || 'Could not send to printer';
+        setPrinterError(msg);
+        pushToast(msg, 'error');
+      } else if (job.phase === 'cancelled') {
+        pushToast('Upload cancelled.', 'info');
+      }
+    },
+  });
+
+  const sending = Boolean(upload.session?.active && upload.session.phase !== 'slicing');
+  useEffect(() => {
+    sendingRef.current = sending;
+  }, [sending]);
 
   const replaceGeometry = useCallback((nextGeo: THREE.BufferGeometry, scaleForStats = sliceSettings.scale) => {
     if (sliceAbortRef.current) {
@@ -389,11 +413,12 @@ export function App() {
     void startAiJob(nextPrompt, 'blueprint', false);
   };
 
-  const handleSlice = async (): Promise<SliceResult | null> => {
+  const handleSlice = async (opts?: { silentErrors?: boolean; onError?: (msg: string) => void }): Promise<SliceResult | null> => {
     if (!geometry) {
       const msg = 'Create or load a 3D model first!';
       setSliceError(msg);
-      pushToast(msg, 'error');
+      opts?.onError?.(msg);
+      if (!opts?.silentErrors) pushToast(msg, 'error');
       return null;
     }
     if (sliceAbortRef.current) {
@@ -418,7 +443,8 @@ export function App() {
       }
       const msg = e instanceof Error ? e.message : 'Slicing failed';
       setSliceError(msg);
-      pushToast(msg, 'error');
+      opts?.onError?.(msg);
+      if (!opts?.silentErrors) pushToast(msg, 'error');
       return null;
     } finally {
       if (sliceAbortRef.current === controller) {
@@ -428,25 +454,72 @@ export function App() {
     }
   };
 
-  const handleSliceAndSend = async () => {
-    const sliced = sliceResult ?? await handleSlice();
-    if (!sliced) return;
-    setPrinterError(null);
-    sendingRef.current = true;
-    setSending(true);
-    try {
-      const res = await api.sendToPrinter(sliced.jobId, true, sliceSettings.nozzleTemp, sliceSettings.bedTemp);
-      setPrinterStatus(res.status);
-      setPrinterError(null);
-      pushToast(res.message, 'success');
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : 'Could not send to printer';
-      setPrinterError(msg);
-      pushToast(msg, 'error');
-    } finally {
-      sendingRef.current = false;
-      setSending(false);
+  const handleSliceAndSend = async (startPrint = true) => {
+    if (upload.session?.active) {
+      upload.reopenModal();
+      return;
     }
+    setPrinterError(null);
+
+    let sliced = sliceResult;
+    if (!sliced) {
+      const previewName = `${modelTitle.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 20) || 'print'}.gcode`;
+      upload.beginSlicing(previewName, startPrint, sliceSettings.nozzleTemp, sliceSettings.bedTemp);
+      let capturedSliceErr: string | null = null;
+      sliced = await handleSlice({
+        silentErrors: true,
+        onError: (msg) => { capturedSliceErr = msg; },
+      });
+      if (!sliced) {
+        if (capturedSliceErr) {
+          upload.failSlicing(capturedSliceErr);
+        } else {
+          upload.clearSlicing();
+        }
+        return;
+      }
+    }
+
+    await upload.startUpload({
+      jobId: sliced.jobId,
+      filename: sliced.filename,
+      startPrint,
+      nozzleTemp: sliceSettings.nozzleTemp,
+      bedTemp: sliceSettings.bedTemp,
+    });
+  };
+
+  const handleCancelUploadModal = () => {
+    if (upload.session?.phase === 'slicing') {
+      if (sliceAbortRef.current) {
+        sliceAbortRef.current.abort();
+        sliceAbortRef.current = null;
+      }
+      setSlicing(false);
+      upload.clearSlicing();
+      pushToast('Slicing cancelled.', 'info');
+      return;
+    }
+    void upload.cancelUpload();
+  };
+
+  const handleRetryUploadModal = () => {
+    const s = upload.session;
+    if (s?.jobId) {
+      setPrinterError(null);
+      void upload.startUpload({
+        jobId: s.jobId,
+        filename: s.filename,
+        startPrint: s.startPrint,
+        nozzleTemp: s.nozzleTemp,
+        bedTemp: s.bedTemp,
+        retryOfUploadId: s.uploadId ?? undefined,
+        clientRequestId: s.uploadId ? undefined : s.clientRequestId,
+        verifyBeforeSend: true,
+      });
+      return;
+    }
+    void handleSliceAndSend(s?.startPrint ?? true);
   };
 
   const handleExportStl = () => {
@@ -693,8 +766,10 @@ export function App() {
           onClearSliceError={() => setSliceError(null)}
           slicing={slicing}
           sending={sending}
+          uploadSession={upload.session}
+          onShowUploadProgress={upload.reopenModal}
           onSlicePreview={() => void handleSlice()}
-          onSliceAndSend={() => void handleSliceAndSend()}
+          onSliceAndSend={() => void handleSliceAndSend(true)}
           onExportStl={handleExportStl}
           onSaveLibrary={() => void handleSaveLibrary()}
           printerStatus={printerStatus}
@@ -718,6 +793,13 @@ export function App() {
       />
 
       <IpadQrDialog open={qrOpen} onClose={() => setQrOpen(false)} />
+
+      <UploadProgressDialog
+        session={upload.session}
+        onClose={upload.closeModal}
+        onCancel={handleCancelUploadModal}
+        onRetry={handleRetryUploadModal}
+      />
 
       <ConfirmDialog
         open={Boolean(deleteTarget)}

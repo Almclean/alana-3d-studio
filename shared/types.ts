@@ -195,6 +195,43 @@ export interface DiscoveredPrinter {
   server?: string;
 }
 
+export type PrinterUploadPhase =
+  | 'slicing'
+  | 'uploading'
+  | 'waiting'
+  | 'retrying'
+  | 'done'
+  | 'failed'
+  | 'cancelled';
+
+export type ServerUploadPhase = Exclude<PrinterUploadPhase, 'slicing'>;
+
+export interface PrinterUploadJobStatus {
+  uploadId: string;
+  jobId: string;
+  filename: string;
+  mode: PrinterConnectionMode;
+  startPrint: boolean;
+  phase: ServerUploadPhase;
+  bytesSent: number;
+  totalBytes: number;
+  percent: number;
+  attempt: number;
+  maxAttempts: number;
+  retryDelayMs?: number;
+  nextRetryAt?: number;
+  statusDetail: string;
+  message?: string;
+  error?: string;
+  canRetry: boolean;
+  alreadyPrinting?: boolean;
+  uncertainOutcome?: boolean;
+  startedAt: number;
+  updatedAt: number;
+  finishedAt?: number;
+  printerStatus?: PrinterStatus;
+}
+
 export interface AppSettingsPublic {
   printerMode: PrinterConnectionMode;
   printerHost: string;

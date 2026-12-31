@@ -71,6 +71,14 @@ When it starts, you will see your local URL and your home Wi-Fi URL (for example
 
 > **Note:** Until you enter your printer's IP, the studio runs in **Virtual Demo Mode** so Alana can design, slice, preview layers, and practice starting/pausing prints safely right away.
 
+### Wi-Fi Upload Progress, Retries & Duplicate-Print Protection
+
+The Tina 2 Plus v3's ESP32 Wi-Fi module can occasionally stall or reset TCP connections (`ECONNRESET`) on multi-megabyte `.gcode` uploads. When you tap **Slice & Print on Tina 2 Plus**, the studio handles this automatically:
+
+- **Live Upload Progress Modal** — opens on desktop, iPad, and phone showing each stage (*Slicing*, *Uploading* with live bytes & percent streamed over SSE with automatic polling fallback on connection blips, *Waiting for printer*, *Retrying*, *Done*, or *Failed* with a manual **Retry** button). You can tap **Hide** to keep an upload running in the background and reopen progress from the Print panel.
+- **Stall Detection & Automatic Retries** — streams the firmware-compatible multipart body in `16 KB` chunks (with explicit `Content-Length` and `Connection: close`, never chunked transfer encoding). If no bytes move or no response arrives for **25 s** (or total attempt time exceeds **5 min**), the upload aborts cleanly and retries up to **3 attempts total** with **3 s** and **6 s** backoff delays (`Retrying (2/3)` / `Retrying (3/3)`). Non-retryable HTTP errors (such as `409 Conflict`) fail immediately without retrying.
+- **Duplicate-Print Protection** — prevents overlapping uploads to the same printer (HTTP `409` lock), deduplicates lost-response upload requests by client request ID, and checks `GET /api/printer` and `GET /api/job` (matching the Tina 2 Plus microSD's FAT 8.3 short filenames like `MINI_C~1.GCO`) before retrying or resending `print=true` jobs after failures, cancellations, or lost responses. If the printer already started printing the file, the studio confirms success instead of uploading again; if all bytes were sent and the printer cannot be reached to verify state, automatic retry stops and warns you to check the printer screen first.
+
 ## Optional AI Upgrades (In Settings)
 
 All keys are stored locally in `data/settings.json` (git-ignored — never committed or exposed in full to the browser):

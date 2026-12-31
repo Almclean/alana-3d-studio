@@ -31,6 +31,7 @@ import type {
   SliceResult,
   SliceSettings,
 } from '@shared/types';
+import type { UploadSessionView } from '../lib/usePrinterUpload';
 
 interface PrintPanelProps {
   stats: MeshStats | null;
@@ -43,6 +44,8 @@ interface PrintPanelProps {
   onClearSliceError?: () => void;
   slicing: boolean;
   sending: boolean;
+  uploadSession?: UploadSessionView | null;
+  onShowUploadProgress?: () => void;
   onSlicePreview: () => void;
   onSliceAndSend: () => void;
   onExportStl: () => void;
@@ -65,6 +68,8 @@ export function PrintPanel({
   onClearSliceError,
   slicing,
   sending,
+  uploadSession,
+  onShowUploadProgress,
   onSlicePreview,
   onSliceAndSend,
   onExportStl,
@@ -217,15 +222,40 @@ export function PrintPanel({
           </label>
         </div>
 
-        <button
-          type="button"
-          className="btn btn-primary"
-          disabled={slicing || sending || !fits}
-          onClick={onSliceAndSend}
-        >
-          <Send size={18} aria-hidden="true" />
-          {slicing ? 'Slicing layers…' : sending ? 'Sending to printer…' : 'Slice & Print on Tina 2 Plus'}
-        </button>
+        {uploadSession?.active && !uploadSession.open && onShowUploadProgress ? (
+          <button
+            type="button"
+            className="btn btn-teal"
+            onClick={onShowUploadProgress}
+          >
+            <Send size={18} aria-hidden="true" />
+            {uploadSession.phase === 'retrying'
+              ? `Retrying (${uploadSession.attempt}/${uploadSession.maxAttempts}) — View Progress`
+              : uploadSession.phase === 'waiting'
+                ? 'Waiting for printer — View Progress'
+                : uploadSession.phase === 'slicing'
+                  ? 'Slicing layers — View Progress'
+                  : `Uploading ${uploadSession.percent}% — View Progress`}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={slicing || sending || !fits}
+            onClick={onSliceAndSend}
+          >
+            <Send size={18} aria-hidden="true" />
+            {slicing
+              ? 'Slicing layers…'
+              : sending
+                ? uploadSession?.phase === 'retrying'
+                  ? `Retrying (${uploadSession.attempt}/${uploadSession.maxAttempts})…`
+                  : uploadSession?.phase === 'waiting'
+                    ? 'Waiting for printer…'
+                    : `Sending ${uploadSession?.percent ?? 0}%…`
+                : 'Slice & Print on Tina 2 Plus'}
+          </button>
+        )}
 
         <div className="btn-grid-2">
           <button type="button" className="btn btn-teal" disabled={slicing || !fits} onClick={onSlicePreview}>
