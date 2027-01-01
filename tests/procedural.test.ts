@@ -151,6 +151,15 @@ test('infinite code and user cancellation stop the child without blocking later 
   assert.equal((await runSculptCode(small)).parts.length, 1);
 });
 
+test('print checks allow a small tapered tip with a few square millimetres of thin area', () => {
+  const { checks } = compileChecked({ flatBase: true, parts: [
+    { type: 'roundedBox', position: [0, 2, 0], size: [10, 6, 8], radius: 1 },
+    { type: 'ellipsoid', position: [0, 5, 0], radii: [2, 6, 0.7], op: 'union' },
+  ] });
+  assert.ok(checks.thinAreaMm2 > 3 && checks.thinAreaMm2 < 15);
+  assert.ok(checks.minFeature && checks.valid);
+});
+
 test('print checks reject a broad sub-millimetre wall left by a cut', linux, async () => {
   const thin = await runSculptCode(`
     s.roundedBox([0,6,0],[18,14,12],1);
@@ -158,7 +167,7 @@ test('print checks reject a broad sub-millimetre wall left by a cut', linux, asy
   const { checks } = compileChecked(thin);
   assert.equal(checks.watertight && checks.flatBase && checks.fitsBed, true);
   assert.equal(checks.minFeature, false);
-  assert.ok(checks.thinAreaMm2 > 10);
+  assert.ok(checks.thinAreaMm2 >= 15);
   assert.equal(checks.valid, false);
 });
 
@@ -209,7 +218,7 @@ function fakeCandidate(code: string, valid = true): Candidate {
     stats: {       triangleCount: 750, fitsBed: true, volumeCm3: 2, surfaceAreaCm2: 10,
       overhangPercent: 2, dimensionsMm: { x: 8, y: 9, z: 10 }     },
     checks: {       valid, minFeature: valid, overhangPercent: 2, dimensionsMm: { x: 8, y: 9, z: 10 }, fitsBed: true, triangleCount: 750, flatBase: true,
-      singleBody: true, watertight: true, baseAreaMm2: 28, thinAreaMm2: valid ? 0 : 8     },
+      singleBody: true, watertight: true, baseAreaMm2: 28, thinAreaMm2: valid ? 0 : 18     },
   };
 }
 
@@ -246,6 +255,51 @@ test('Vision compares each actual render, ignores invalid 99, keeps best earlier
   assert.ok(history.rounds[1].critique[0].includes('curl'));
 });
 
+test('Vision retries a failed request or malformed review once against the same render', async () => {
+  for (const failure of ['network', 'parse']) {
+    const renders: string[] = [];
+    const { history } = await runHillClimb('seal', { refine: true }, async ({ images }) => {
+      if (!images.length) return 'v0';
+      renders.push(Buffer.from(images[0].data, 'base64').toString());
+      if (renders.length === 1) {
+        if (failure === 'network') throw new TypeError('fetch failed');
+        return '{"score":';
+      }
+      return renders.length === 2 ? response(78, 'v1') : response(93);
+    }, { build: async ({ code }) => fakeCandidate(code) });
+    assert.deepEqual(renders, ['render v0', 'render v0', 'render v1']);
+    assert.deepEqual(history.rounds.map(r => r.apiCalls), [3, 1]);
+    assert.equal(history.apiCalls, 4);
+    assert.equal(history.bestRound, 1);
+    assert.equal(history.stop, 'score');
+  }
+});
+
+test('Vision prefers a valid round over higher scores and otherwise keeps the best structural fallback', async () => {
+  const candidates = [fakeCandidate('v0', false), fakeCandidate('v1', false), fakeCandidate('v2', false)];
+  candidates[2].checks.triangleCount = 500_000;
+  const run = () => runHillClimb('seal', { refine: true, maxRounds: 3 }, async ({ text }) => {
+    if (text.includes('design v0')) return response(96, 'v1');
+    if (text.includes('design v1')) return response(80, 'v2');
+    return response(99);
+  }, { initialDesign: { code: 'v0' }, build: async ({ code }) => candidates.find(c => c.sculpt.title === code)! });
+  const fallback = await run();
+  assert.equal(fallback.history.stop, 'rounds');
+  assert.equal(fallback.history.bestRound, 0);
+  assert.equal(fallback.best, candidates[0]);
+  assert.equal(fallback.best?.checks.valid, false);
+  candidates[1] = fakeCandidate('v1');
+  const valid = await run();
+  assert.equal(valid.history.bestRound, 1);
+  assert.equal(valid.best, candidates[1]);
+  candidates[0].checks.singleBody = false;
+  candidates[1] = fakeCandidate('v1', false);
+  candidates[1].checks.flatBase = false;
+  const invalid = await run();
+  assert.equal(invalid.history.bestRound, null);
+  assert.equal(invalid.history.stop, 'invalid');
+});
+
 test('single shot, 92 threshold, eight-round cap, failed geometry repair, provider failure and cancellation', async () => {
   const build = async ({ code }: { code: string }) => fakeCandidate(code);
   const single = await runHillClimb('seal', {}, async () => small, { build });
@@ -274,6 +328,8 @@ test('single shot, 92 threshold, eight-round cap, failed geometry repair, provid
   const failed = await runHillClimb('seal', { refine: true }, async ({ images }) =>
     images.length ? response(105) : small, { build });
   assert.equal(failed.history.stop, 'provider');
+  assert.equal(failed.history.apiCalls, 3);
+  assert.equal(failed.history.rounds[0].subScores, undefined);
   assert.equal(failed.history.bestRound, 0);
   const controller = new AbortController();
   const cancel = runHillClimb('seal', { refine: true }, async () => new Promise(() => { }), { signal: controller.signal });

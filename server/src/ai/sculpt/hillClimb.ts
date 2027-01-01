@@ -1,4 +1,5 @@
-import type { SculptBlueprint, SculptHistory, SculptOptions, SculptRound } from '../../../../shared/types.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { SculptBlueprint, SculptChecks, SculptHistory, SculptOptions, SculptRound } from '../../../../shared/types.js';
 import { runSculptCode } from './codeSandbox.js';
 import { SCULPT_SYSTEM_PROMPT } from './prompt.js';
 import { sanitizeSculpt } from './schema.js';
@@ -102,17 +103,22 @@ function review(text: string, round: SculptRound) {
   const raw = object(text);
   const sub = raw.subScores as Record<string, unknown>;
   if (!sub || !Array.isArray(raw.critique)) throw new Error('Incomplete critique.');
+  const score = rating(raw.score);
   round.subScores = {
     silhouette: rating(sub.silhouette), flow: rating(sub.flow),
     detail: rating(sub.detail), printability: rating(sub.printability),
   };
   round.critique = raw.critique.filter(v => typeof v === 'string').slice(0, 6).map(v => v.slice(0, 400));
-  round.score = rating(raw.score);
+  round.score = score;
   const revised = raw.code ?? raw.revisedCode;
   return typeof revised === 'string' ? unfence(revised) : '';
 }
 
-/** One generation, then one combined critique/rewrite per rendered round.
+function structurallyPrintable(checks: SculptChecks) {
+  return checks.watertight && checks.singleBody && checks.flatBase && checks.fitsBed && checks.triangleCount < 500_000;
+}
+
+/** One generation, then a combined critique/rewrite per rendered round.
  * A score belongs only to the image sent in that call. Keep just the best
  * printable candidate in memory and never cache intermediate STLs. */
 export async function runHillClimb(prompt: string, options: SculptOptions, helium: Helium | undefined, hooks: Hooks = {}) {
@@ -177,26 +183,30 @@ export async function runHillClimb(prompt: string, options: SculptOptions, heliu
         candidate = await bounded(() => (hooks.build ?? buildCandidate)(input, signal));
         const { checks, meshMs, renderMs, png } = candidate;
         Object.assign(round, { checks, meshMs, renderMs });
-        // Retain a printable initial mesh even if Vision times out or fails.
-        if (checks.valid && !best) { best = candidate; history.bestRound = i; }
         if (!options.refine) {
-          history.stop = checks.valid ? 'single' : 'invalid';
+          history.stop = structurallyPrintable(checks) ? 'single' : 'invalid';
           break;
         }
         stage = 'review';
-        const revised = review(await request([
+        const reviewText = [
           target, 'VISION REVIEW. First image is the current sculpt. Top row front and front-left, bottom row right and back/top.',
           reference.length ? 'Second image is the target reference.' : '',
           'Measured checks ' + JSON.stringify(checks),
           'Current design ' + current.code,
           i + 1 === rounds ? 'Only score and critique this final render.' : 'Give full revised code for the next render.',
-        ].join('\n'), png), round);
-        if (checks.valid && round.score !== null && round.score > bestScore) {
-          bestScore = round.score;
-          history.bestRound = i;
-          best = candidate;
+        ].join('\n');
+        const reviewRender = async () => review(await request(reviewText, png), round);
+        let revised: string;
+        try {
+          revised = await reviewRender();
+        } catch (error) {
+          signal.throwIfAborted();
+          const status = error instanceof Error && 'status' in error ? error.status : undefined;
+          if (!helium || (typeof status === 'number' && status < 500 && status !== 408 && status !== 429)) throw error;
+          await delay(1500, undefined, { signal });
+          revised = await reviewRender();
         }
-        if (bestScore >= 92) { history.stop = 'score'; break; }
+        if (checks.valid && round.score !== null && round.score >= 92) { history.stop = 'score'; break; }
         if (i + 1 < rounds) {
           if (!revised) { history.stop = 'provider'; round.error = 'Missing revised code.'; break; }
           current = { ...current, code: revised, legacy: undefined };
@@ -217,6 +227,16 @@ export async function runHillClimb(prompt: string, options: SculptOptions, heliu
         repair = '\nRebuild this failed program with simpler connected, printable geometry.\n' + (current?.code ?? '');
         current = undefined;
       } finally {
+        // Keep an unscored mesh on review failure. Validity takes priority over score.
+        if (candidate && structurallyPrintable(candidate.checks)) {
+          const score = round.score ?? -1;
+          if (!best || (candidate.checks.valid && !best.checks.valid) ||
+              (candidate.checks.valid === best.checks.valid && score > bestScore)) {
+            best = candidate;
+            bestScore = score;
+            history.bestRound = i;
+          }
+        }
         round.elapsedMs = Math.round(performance.now() - began);
         hooks.onRound?.(round, candidate);
       }

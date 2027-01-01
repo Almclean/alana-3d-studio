@@ -727,7 +727,7 @@ export function heliumClient(apiKey: string, callbacks?: AiGenerationCallbacks):
       thinkingLevel: mapThinkingLevel(thinkingLevel), includeThoughts: false, maxOutputTokens: 32_768,
       totalTimeoutMs: 240_000, idleTimeoutMs: 120_000, callbacks: { ...callbacks, signal },
     });
-    if (!result.ok) throw new Error('Helium sculpt request failed.');
+    if (!result.ok) throw Object.assign(new Error('Helium sculpt request failed.'), { status: result.status });
     return result.text;
   };
 }

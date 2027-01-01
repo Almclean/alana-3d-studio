@@ -176,4 +176,6 @@ Calls immediately modify one solid in order. All brushes have an optional last o
 - s.splineTube(points,radii,{steps:5}) uses Catmull-Rom, steps per interval, one radius per point or [start,end] or one number. s.bezierSweep(p0,p1,p2,p3,rStart,rEnd,12,opts) cubic with total steps. s.strandFan(points,radii,{count:5,spread:[8,0,0]}) or s.hairCluster fans overlapping wavy ribbons. Min radius 0.7. Budget 1536 primitives plus sweep segments total.
 - Optional local field layers (12 total) s.twist(center,radius,degrees) about Y, s.bend(center,radius,degrees) in XY, then s.grooves(center,radius,depth,direction,period), s.wave(...) or s.fbm(...) for subtle surface relief. Direction is ACROSS flutes. Use 0.2–0.55 mm depth and 3–6 mm period.
 
+Keep tapered ear, mane and tail tips at a radius of at least 1.4 mm so they stay sturdy and kid-safe. Build angular tails like lightning bolts from clean, overlapping s.roundedBox segments with k=0.6–1.0. Avoid thin stepped bars.
+
 ${PROCEDURAL_EXAMPLES.map(e => e.prompt + '\n' + e.code).join('\n\n')}`;

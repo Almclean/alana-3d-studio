@@ -246,12 +246,14 @@ export function compileChecked(sculpt: SculptBlueprint) {
   const mesh = compileSculpt(sculpt, true);
   const stats = computeMeshStats(mesh);
   const { base, thin } = contactAndThickness(mesh);
+  // Allow small tapered ear, mane and tail tips while rejecting thin sheets.
+  const minFeature = thin < 15;
   const checks: SculptChecks = {
     watertight: true, singleBody: true, flatBase: base >= 1, baseAreaMm2: +base.toFixed(2),
-    minFeature: thin < 3, thinAreaMm2: +thin.toFixed(2),
+    minFeature, thinAreaMm2: +thin.toFixed(2),
     fitsBed: stats.fitsBed, triangleCount: mesh.triangleCount,
     dimensionsMm: stats.dimensionsMm, overhangPercent: stats.overhangPercent,
-    valid: base >= 1 && thin < 3 && stats.fitsBed && mesh.triangleCount < 500_000 && stats.volumeCm3 > 0,
+    valid: base >= 1 && minFeature && stats.fitsBed && mesh.triangleCount < 500_000 && stats.volumeCm3 > 0,
   };
   return { mesh, stats, checks };
 }
