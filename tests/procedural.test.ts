@@ -177,6 +177,7 @@ test('all three executable few-shots survive sandbox, field, mesh checks and pre
     const { mesh, checks } = compileChecked(sculpt);
     assert.equal(checks.valid, true, JSON.stringify(checks));
     assert.ok(checks.watertight && checks.singleBody && checks.minFeature && checks.baseAreaMm2 > 5);
+    assert.ok(checks.baseAreaMm2 > 400, example.title + ' should have a sturdy base');
     assert.ok(mesh.triangleCount > 50000 && mesh.triangleCount < 500000);
     if (i === 0) {
       const ring = sculpt.parts.find(p => p.type === 'torus');

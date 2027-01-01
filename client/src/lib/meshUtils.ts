@@ -79,13 +79,15 @@ export function parseModelFileToGeometry(buffer: ArrayBuffer, filename: string):
   return out;
 }
 
-export function computeGeometryStats(geometry: THREE.BufferGeometry, scale = 1): MeshStats {
+export function computeGeometryStats(geometry: THREE.BufferGeometry, scale = 1, rotationZ = 0): MeshStats {
   const pos = geometry.getAttribute('position');
   geometry.computeBoundingBox();
   const bb = geometry.boundingBox!;
-  const sx = (bb.max.x - bb.min.x) * scale;
+  // Studio turns are quarter turns. The worker provides exact final dimensions.
+  const turned = rotationZ % 180 !== 0;
+  const sx = (turned ? bb.max.z - bb.min.z : bb.max.x - bb.min.x) * scale;
   const sy = (bb.max.y - bb.min.y) * scale;
-  const sz = (bb.max.z - bb.min.z) * scale;
+  const sz = (turned ? bb.max.x - bb.min.x : bb.max.z - bb.min.z) * scale;
 
   let vol = 0;
   let totalArea = 0;

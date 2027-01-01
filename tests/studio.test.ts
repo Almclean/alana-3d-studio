@@ -108,8 +108,9 @@ test('built-in Clipper2 slicer emits valid Tina 2 Plus v3 Marlin G-code for 20mm
   assert.ok(sliced.gcode.includes(';Filament used:'));
   assert.ok(sliced.gcode.includes(';LAYER_COUNT:'));
   assert.ok(sliced.gcode.includes('G29'));
-  assert.ok(sliced.gcode.includes('M190 S55'));
-  assert.ok(sliced.gcode.includes('M109 S205'));
+  assert.ok(sliced.gcode.includes('M190 S60'));
+  assert.ok(sliced.gcode.includes('M109 S210'));
+  assert.ok(sliced.gcode.includes('M104 S205'));
 
   // Zero T0 suffixes on temp commands
   for (const line of sliced.gcode.split('\n')) {
@@ -281,15 +282,16 @@ test('wall and skin offsets stay inside the part, including corners opposite the
   }
 });
 
-test('PLA fan is off for adhesion and full on layer 1, while explicit settings and other profiles still apply', () => {
+test('PLA cooling ramps after two fan-free layers, while explicit settings and other profiles still apply', () => {
   const mesh = transformMesh(parseModelBuffer(makeCubeStl(4)), { centerBed: true });
   const options = { machineType: TINA2_PLUS_SPECS.defaultMachineType };
   const pla = sliceWithBuiltin(mesh, createSliceSettings(), options).gcode;
-  assert.match(pla, /M104 S150\b[^]*M107\b[^]*M109 S205\b[^]*;LAYER:0\n/);
-  assert.match(pla, /;LAYER:1\nM106 S255\n/);
-  assert.deepEqual(pla.match(/^M10[67]\b/gm), ['M107', 'M106', 'M107']);
+  assert.match(pla, /M104 S150\b[^]*M107\b[^]*M109 S210\b[^]*;LAYER:0\n/);
+  assert.doesNotMatch(pla.split(';LAYER:2')[0], /^M106\b/m);
+  assert.match(pla, /;LAYER:1\nM104 S205\b[^]*;LAYER:2\nM106 S128\n[^]*;LAYER:3\nM106 S255\n/);
+  assert.deepEqual(pla.match(/^M10[67]\b/gm), ['M107', 'M106', 'M106', 'M107']);
   const custom = createSliceSettings('balanced', 'PLA', { nozzleTemp: 210, fanPercent: 40 });
-  assert.match(sliceWithBuiltin(mesh, custom, options).gcode, /M109 S210\b[^]*;LAYER:1\nM106 S102\n/);
+  assert.match(sliceWithBuiltin(mesh, custom, options).gcode, /M109 S215\b[^]*;LAYER:1\nM104 S210\b[^]*;LAYER:2\nM106 S51\n[^]*;LAYER:3\nM106 S102\n/);
   assert.match(sliceWithBuiltin(mesh, createSliceSettings('balanced', 'PETG'), options).gcode, /M109 S235\b[^]*M106 S115\b/);
   assert.match(sliceWithBuiltin(mesh, createSliceSettings('quick-quiet', 'PLA'), options).gcode, /M106 S204\b/);
 });
@@ -434,7 +436,7 @@ test('Express API endpoints work end-to-end', async () => {
     })).json() as { ok: boolean; status: { stateText: string; nozzleTarget: number; bedTarget: number } };
     assert.equal(send.ok, true);
     assert.equal(send.status.nozzleTarget, 205);
-    assert.equal(send.status.bedTarget, 55);
+    assert.equal(send.status.bedTarget, 60);
     assert.equal(send.status.stateText, 'Heating');
 
     const status = await (await fetch(`${base}/api/printer/status`)).json() as { connected: boolean };

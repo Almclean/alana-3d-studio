@@ -1,3 +1,4 @@
+import { PrintabilityControls } from './PrintabilityControls';
 import { useState } from 'react';
 import {
   AlertTriangle,
@@ -26,6 +27,7 @@ import {
 import type {
   MaterialId,
   MeshStats,
+  PrintabilityCheck,
   PrintPresetId,
   PrinterStatus,
   SliceResult,
@@ -35,6 +37,8 @@ import type { UploadSessionView } from '../lib/usePrinterUpload';
 
 interface PrintPanelProps {
   stats: MeshStats | null;
+  check: PrintabilityCheck | null;
+  checkError: string | null;
   settings: SliceSettings;
   onSettingsChange: (patch: Partial<SliceSettings>) => void;
   onPresetChange: (preset: PrintPresetId) => void;
@@ -59,6 +63,8 @@ interface PrintPanelProps {
 
 export function PrintPanel({
   stats,
+  check,
+  checkError,
   settings,
   onSettingsChange,
   onPresetChange,
@@ -94,9 +100,7 @@ export function PrintPanel({
   const estGrams = sliceResult?.filamentGrams ?? Number(((stats?.volumeCm3 ?? 8) * 0.62 * MATERIALS[settings.material].densityGcm3).toFixed(1));
   const estMeters = sliceResult ? (sliceResult.filamentMm / 1000).toFixed(2) : ((estGrams / 3.0)).toFixed(2);
   const estCost = sliceResult ? sliceResult.filamentCostUsd.toFixed(2) : ((estGrams / 1000) * 20).toFixed(2);
-  const fits = sliceResult?.fitsBed ?? stats?.fitsBed ?? true;
-  const overhang = sliceResult?.overhangPercent ?? stats?.overhangPercent ?? 0;
-  const dims = sliceResult?.dimensionsMm ?? stats?.dimensionsMm ?? { x: 0, y: 0, z: 0 };
+  const fits = check?.fitsBed ?? stats?.fitsBed ?? true;
 
   const isBusyPrinting =
     printerStatus?.stateText === 'Printing' ||
@@ -141,18 +145,7 @@ export function PrintPanel({
           </div>
         </div>
 
-        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.82rem', fontWeight: 700, color: 'var(--ink-muted)' }}>
-          <span className="mono">Size: {dims.x} × {dims.y} × {dims.z} mm</span>
-          <span className={`badge ${overhang > 12 && !settings.supports ? 'warn' : 'ok'}`} style={{ fontSize: '0.74rem' }}>
-            {overhang > 12 && !settings.supports ? `${overhang}% overhangs` : 'Easy print'}
-          </span>
-        </div>
-
-        {sliceResult?.warnings && sliceResult.warnings.length > 0 && (
-          <div style={{ background: 'var(--amber-soft)', color: '#7a4900', padding: '0.55rem 0.7rem', borderRadius: 12, fontSize: '0.82rem', fontWeight: 600 }}>
-            {sliceResult.warnings[0]}
-          </div>
-        )}
+        <PrintabilityControls settings={settings} onChange={onSettingsChange} stats={stats} check={check} checkError={checkError} />
 
         {sliceError && (
           <div className="printer-error-box" role="alert">
@@ -211,17 +204,6 @@ export function PrintPanel({
           </span>
         </div>
 
-        <div className="btn-grid-2">
-          <label className="check-row" style={{ background: 'var(--bg-soft)', padding: '0 0.65rem', borderRadius: 12, border: '1.5px solid var(--border-warm)' }}>
-            <input type="checkbox" checked={settings.brim} onChange={(e) => onSettingsChange({ brim: e.target.checked })} />
-            Extra Grip Brim
-          </label>
-          <label className="check-row" style={{ background: 'var(--bg-soft)', padding: '0 0.65rem', borderRadius: 12, border: '1.5px solid var(--border-warm)' }}>
-            <input type="checkbox" checked={settings.supports} onChange={(e) => onSettingsChange({ supports: e.target.checked })} />
-            Supports
-          </label>
-        </div>
-
         {uploadSession?.active && !uploadSession.open && onShowUploadProgress ? (
           <button
             type="button"
@@ -273,7 +255,7 @@ export function PrintPanel({
               <Download size={15} aria-hidden="true" /> .gcode (TF)
             </a>
           ) : (
-            <button type="button" className="btn btn-soft" disabled={slicing} onClick={onSlicePreview}>
+            <button type="button" className="btn btn-soft" disabled={slicing || !fits} onClick={onSlicePreview}>
               <Download size={15} aria-hidden="true" /> .gcode (TF)
             </button>
           )}

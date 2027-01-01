@@ -27,8 +27,11 @@ export interface SliceSettings {
   fanPercent: number; // 0..100
   nozzleTemp: number; // C
   bedTemp: number; // C
-  brim: boolean;
-  supports: boolean;
+  /** Omitted means automatic. brimMode, if present, takes precedence over the legacy switch. */
+  brim?: boolean;
+  brimMode?: 'auto' | 'on' | 'off';
+  supports?: boolean;
+  addPlinth?: boolean | 'auto';
   scale: number; // 0.25..2.5
   rotationZ: number; // degrees in printer Z-up frame (yaw around vertical axis)
 }
@@ -46,7 +49,43 @@ export interface LayerPreviewData {
   layers: LayerPreviewLayer[];
 }
 
-export interface SliceResult {
+export interface Printability {
+  riskLevel: 'safe' | 'caution' | 'high';
+  metrics: {
+    /** Projected bed-facing facets within 0.05 mm of the plate. */
+    contactAreaMm2: number;
+    contactIslandCount: number;
+    smallestContactAreaMm2: number;
+    /** Fused model section at the first extrusion height, excluding brim and supports. */
+    firstLayerAreaMm2: number;
+    islandCount: number;
+    smallestIslandAreaMm2: number;
+    /** Area inside the actual outer wall centreline (half a bead inset). */
+    outerWallAreaMm2: number;
+    footprintWidthMm: number;
+    footprintDepthMm: number;
+    aspectRatio: number;
+    overhangPercent: number;
+    /** Largest sampled distance from new plastic to previous-layer material. */
+    maxUnsupportedMm: number;
+    /** Layers with a jump over 1 mm or no previous section. */
+    unsupportedLayerCount: number;
+    midAirIslandCount: number;
+  };
+  safeguards: { brim: boolean; brimWidthMm: number; supports: boolean; plinth: boolean };
+  autoApplied: Array<'brim' | 'supports' | 'plinth'>;
+  warnings: string[];
+}
+
+export interface PrintabilityCheck {
+  dimensionsMm: { x: number; y: number; z: number };
+  fitsBed: boolean;
+  overhangPercent: number;
+  printability: Printability;
+  warnings: string[];
+}
+
+export interface SliceResult extends PrintabilityCheck {
   jobId: string;
   filename: string;
   estimatedSeconds: number;
@@ -54,10 +93,6 @@ export interface SliceResult {
   filamentGrams: number;
   filamentCostUsd: number;
   layerCount: number;
-  dimensionsMm: { x: number; y: number; z: number };
-  fitsBed: boolean;
-  overhangPercent: number;
-  warnings: string[];
   slicerEngine: 'builtin' | 'prusaslicer' | 'orcaslicer';
   preview: LayerPreviewData;
 }

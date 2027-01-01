@@ -1,5 +1,6 @@
 import { TINA2_PLUS_SPECS as bed, type SculptBlueprint, type SculptChecks } from '../../../../shared/types.js';
 import { computeMeshStats, type ParsedMesh, validateMesh } from '../../slicer/stlParser.js';
+import { standingBase } from '../../../sculpt-sandbox/stand.js';
 import { prepareField } from './field.js';
 import { marchingCubes, type IndexedSurface } from './marchingCubes.js';
 
@@ -161,7 +162,8 @@ function toPrinter({ vertices: v, faces, largest }: Body): ParsedMesh {
 
 /** Compile a sanitized, Y-up sculpt into one centered, Z-up printer mesh. */
 export function compileSculpt(sculpt: SculptBlueprint, fine = false): ParsedMesh {
-  const field = prepareField(sculpt.parts, sculpt.layers);
+  let field = prepareField(sculpt.parts, sculpt.layers);
+  let checkedFeet = false;
   const span = Math.max(...field.max.map((m, i) => m - field.min[i]));
   if (!Number.isFinite(span)) throw new Error('No additive clay shapes.');
   let step = Math.max(fine ? 0.30 : 0.45, span / 156, (span + 2 * field.padding) / 186);
@@ -178,6 +180,14 @@ export function compileSculpt(sculpt: SculptBlueprint, fine = false): ParsedMesh
       // A floating or tangent figurine needs a small slice through the feet.
       floor = body.bottom + Math.min(step * 1.5, (body.top - body.bottom) / 4);
       continue;
+    }
+    if (!checkedFeet && sculpt.flatBase && sculpt.parts.length > 1) {
+      checkedFeet = true;
+      const stand = standingBase(body, floor);
+      if (stand) {
+        field = prepareField(sculpt.parts, sculpt.layers, stand);
+        continue;
+      }
     }
     const count = body.faces.length / 3;
     if (count > (fine ? 440_000 : 125_000) && attempt < 4) {

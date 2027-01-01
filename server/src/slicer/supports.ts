@@ -1,4 +1,5 @@
-import type { Paths64 } from 'clipper2-js';
+import { Clipper, FillRule, type Paths64 } from 'clipper2-js';
+import { islands, safeIntersect, SCALE } from './sections.js';
 import { TINA2_PLUS_SPECS } from '../../../shared/types.js';
 
 // Index the bed at one support bead per cell. A post spans four cells
@@ -108,90 +109,170 @@ function hasNeighborOccupied(grid: Uint8Array, r: number, c: number, radius: num
   return false;
 }
 
-// Project whole posts, never individual hatch strokes. An obstacle stops
-// projection even when it is only beside a post. Only commit the column
-// when it can stand on the bed or on a part directly under its center.
-export function buildSupportFootprints(polys: Paths64[], layerHeight: number, scale: number): Array<Uint8Array | undefined> {
-  const footprints: Array<Uint8Array | undefined> = new Array(polys.length);
-  const gap = Math.max(1, Math.round(0.2 / layerHeight));
-  const tops = new Map<number, number>();
+// Distance from a newly occupied sample to the nearest previous-layer edge.
+// Check actual segments, including holes. A binary test for an occupied grid
+// neighbour misses smooth surfaces advancing by less than one grid cell.
+function distanceToPart(x: number, y: number, paths: Paths64): number {
+  let best = Infinity;
+  for (const path of paths) {
+    let a = path[path.length - 1];
+    for (const b of path) {
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const u = x - a.x, v = y - a.y;
+      const t = Math.max(0, Math.min(1, (u * dx + v * dy) / (dx * dx + dy * dy)));
+      best = Math.min(best, (u - t * dx) ** 2 + (v - t * dy) ** 2);
+      a = b;
+    }
+  }
+  return Math.sqrt(best) / SCALE;
+}
+
+export function inspectOverhangs(polys: Paths64[], layerHeight: number) {
+  const model: Uint8Array[] = [];
+  const seeds: number[][] = polys.map(() => []);
+  const airborne: Array<{ layer: number; x: number; y: number }> = [];
   const overhang = new Uint8Array(SIZE);
-  let model = new Uint8Array(SIZE);
-  let below = new Uint8Array(SIZE);
-  let bounds = rasterizePolysToGrid(polys[polys.length - 1], model, scale);
-
-  for (let k = polys.length - 1; k >= 0; k--) {
-    for (const [idx, top] of tops) {
-      const r = Math.floor(idx / SUP_GW);
-      const c = idx % SUP_GW;
-      const blocked = hasNeighborOccupied(model, r, c, POST_RADIUS + 1);
-      if (!blocked && k > 0) continue;
-      tops.delete(idx);
-      if (blocked && !model[idx]) continue;
-      const base = blocked ? k + gap + 1 : 0;
-      for (let j = base; j <= top; j++) {
-        const cells = footprints[j] ??= new Uint8Array(SIZE);
-        for (let row = r - POST_RADIUS; row < r + POST_RADIUS; row++) {
-          const mid = row * SUP_GW + c;
-          cells.fill(1, mid - POST_RADIUS, mid + POST_RADIUS);
+  let maxUnsupportedMm = 0, unsupportedLayerCount = 0;
+  for (let k = 0; k < polys.length; k++) {
+    const cells = model[k] = new Uint8Array(SIZE);
+    const bounds = rasterizePolysToGrid(polys[k], cells, SCALE);
+    if (!k || !polys[k].length) continue;
+    const below = polys[k - 1];
+    for (const { path, area, holes } of islands(polys[k])) {
+      if (safeIntersect([path, ...holes], below, FillRule.NonZero).length) continue;
+      // clipper2-js getBounds reuses a global rectangle across calls.
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const p of path) {
+        minX = Math.min(minX, p.x); minY = Math.min(minY, p.y);
+        maxX = Math.max(maxX, p.x); maxY = Math.max(maxY, p.y);
+      }
+      const x = (minX + maxX) / (2 * SCALE), y = (minY + maxY) / (2 * SCALE);
+      airborne.push({ layer: k, x, y });
+      // Seed small growing organic tips at their first layer. Ignore an
+      // isolated sub-bead speck unless it develops into a wider surface.
+      if (area >= 0.8 || polys[k + 1]?.some(p =>
+        Clipper.area(p) > SCALE ** 2 && safeIntersect([p], [path], FillRule.NonZero).length)) {
+        const r = Math.floor(y / SUPPORT_WIDTH), c = Math.floor(x / SUPPORT_WIDTH);
+        if (cells[r * SUP_GW + c]) {
+          const mid = r * SUP_GW + c;
+          seeds[k].push(mid, mid - 1, mid + 1, mid - SUP_GW, mid + SUP_GW);
         }
       }
     }
-    if (k === 0) break;
-
-    const belowBounds = rasterizePolysToGrid(polys[k - 1], below, scale);
-    if (bounds && k > gap) {
-      overhang.fill(0);
-      const margin = MARGIN + POST_RADIUS;
-      const r0 = Math.max(margin, bounds.minR);
-      const r1 = Math.min(SUP_GH - margin - 1, bounds.maxR);
-      const c0 = Math.max(margin, bounds.minC);
-      const c1 = Math.min(SUP_GW - margin - 1, bounds.maxC);
-      for (let r = r0; r <= r1; r++) {
-        for (let c = c0; c <= c1; c++) {
-          const i = r * SUP_GW + c;
-          if (model[i] && !hasNeighborOccupied(below, r, c, 1)) overhang[i] = 1;
-        }
-      }
-
-      for (let r = r0; r <= r1; r++) {
-        for (let c = c0; c <= c1; c++) {
-          const i = r * SUP_GW + c;
-          if (!overhang[i] || tops.has(i)) continue;
-          // Require a local patch before widening it. A few isolated
-          // pixels at a tip or a tessellation seam don't merit a tower.
-          let count = 0;
-          for (let y = r - 2; y <= r + 2; y++) {
-            for (let x = c - 2; x <= c + 2; x++) count += overhang[y * SUP_GW + x];
-          }
-          if (count >= 6) tops.set(i, k - gap - 1);
-        }
+    if (!bounds) continue;
+    overhang.fill(0);
+    const { minR, maxR, minC, maxC } = bounds;
+    let jump = 0;
+    for (let r = minR; r <= maxR; r++) {
+      for (let c = minC; c <= maxC; c++) {
+        const i = r * SUP_GW + c;
+        if (!cells[i] || model[k - 1][i]) continue;
+        const d = below.length ? distanceToPart((c + 0.5) * SUPPORT_WIDTH * SCALE, (r + 0.5) * SUPPORT_WIDTH * SCALE, below) : Infinity;
+        if (Number.isFinite(d)) jump = Math.max(jump, d);
+        if (d > Math.max(0.19, layerHeight)) overhang[i] = 1;
       }
     }
-    [model, below] = [below, model];
-    bounds = belowBounds;
+    maxUnsupportedMm = Math.max(maxUnsupportedMm, jump);
+    if (jump > 1 || (!below.length && polys[k].length)) unsupportedLayerCount++;
+    const margin = MARGIN + POST_RADIUS;
+    for (let r = Math.max(margin, minR); r <= Math.min(maxR, SUP_GH - margin - 1); r++) {
+      for (let c = Math.max(margin, minC); c <= Math.min(maxC, SUP_GW - margin - 1); c++) {
+        const i = r * SUP_GW + c;
+        if (!overhang[i]) continue;
+        let count = 0;
+        for (let y = r - 2; y <= r + 2; y++) {
+          for (let x = c - 2; x <= c + 2; x++) count += overhang[y * SUP_GW + x];
+        }
+        if (count >= 5) seeds[k].push(i);
+      }
+    }
+  }
+  return { model, seeds, airborne, maxUnsupportedMm, unsupportedLayerCount };
+}
+
+function overlaps(grid: Uint8Array, i: number): boolean {
+  return Boolean(grid[i] || grid[i + 1] || grid[i + SUP_GW] || grid[i + SUP_GW + 1]);
+}
+
+type Inspection = ReturnType<typeof inspectOverhangs>;
+
+export function uncoveredIslands({ airborne }: Inspection, footprints: Array<Uint8Array | undefined>, layerHeight: number) {
+  const gap = Math.max(1, Math.round(0.2 / layerHeight));
+  return airborne.filter(({ layer, x, y }) => {
+    const roof = footprints[layer - gap - 1];
+    return !roof || !hasNeighborOccupied(roof, Math.floor(y / SUPPORT_WIDTH), Math.floor(x / SUPPORT_WIDTH), 2);
+  });
+}
+
+// Grow posts downward one layer at a time. A curved cheek or a loop may
+// obstruct just one side of a post. Trim that side, preserving the rest.
+export function buildSupportFootprints({ model, seeds }: Inspection, layerHeight: number) {
+  const footprints: Array<Uint8Array | undefined> = new Array(model.length);
+  const gap = Math.max(1, Math.round(0.2 / layerHeight));
+  const clearance = new Uint8Array(SIZE);
+  function excludePart(k: number) {
+    clearance.fill(0);
+    for (let j = Math.max(0, k - gap); j <= Math.min(model.length - 1, k + gap); j++) {
+      const part = model[j];
+      for (let i = 0; i < SIZE; i++) clearance[i] |= part[i];
+    }
+  }
+  for (let k = model.length - gap - 2; k >= 0; k--) {
+    const above = footprints[k + 1];
+    const starts = seeds[k + gap + 1];
+    if (!above && !starts.length) continue;
+    const cells = above?.slice() ?? new Uint8Array(SIZE);
+    for (const idx of starts) {
+      const c = idx % SUP_GW, r = Math.floor(idx / SUP_GW);
+      for (let y = Math.max(MARGIN, r - POST_RADIUS); y < Math.min(SUP_GH - MARGIN - 1, r + POST_RADIUS); y++) {
+        cells.fill(1, y * SUP_GW + Math.max(MARGIN, c - POST_RADIUS),
+          y * SUP_GW + Math.min(SUP_GW - MARGIN - 1, c + POST_RADIUS));
+      }
+    }
+    excludePart(k);
+    let any = false;
+    for (let i = 0; i < SIZE; i++) {
+      if (!cells[i]) continue;
+      // A cell's perimeter runs between this sample and the next.
+      const r = Math.floor(i / SUP_GW), c = i % SUP_GW;
+      // The wire itself extends past the sampled centreline. Keep its
+      // side clear of the next layer too, especially around rounded tips.
+      let beside = false;
+      for (let j = k; j <= k + gap && !beside; j++) {
+        beside = hasNeighborOccupied(model[j], r, c, 1) || hasNeighborOccupied(model[j], r + 1, c + 1, 1);
+      }
+      // Where the surface slopes away, allow the first bead to land
+      // directly above it. Keep the full lateral margin on vertical walls.
+      const slope = k > gap && overlaps(model[k - gap - 1], i);
+      if (overlaps(clearance, i) || (beside && !slope)) cells[i] = 0;
+      else any = true;
+    }
+    if (any) footprints[k] = cells;
   }
 
-  // Work downward so the test for a new base uses the original column
-  // below, before that column grows its own pad.
-  for (let k = footprints.length - 1; k >= 0; k--) {
+  // Discard any material with no anchor. New roots need solid model
+  // directly underneath, separated by the same breakaway gap as the roof.
+  for (let k = 0; k < footprints.length; k++) {
     const cells = footprints[k];
     if (!cells) continue;
-    const previous = footprints[k - 1];
+    const previous = footprints[k - 1], landing = model[k - gap - 1];
     const roots: number[] = [];
+    let any = false;
     for (let i = 0; i < SIZE; i++) {
-      if (cells[i] && !previous?.[i]) roots.push(i);
+      if (!cells[i]) continue;
+      if (!previous?.[i]) {
+        if (!k || (landing && overlaps(landing, i))) roots.push(i);
+        else if (!previous || !hasNeighborOccupied(previous, Math.floor(i / SUP_GW), i % SUP_GW, 1)) {
+          cells[i] = 0;
+          continue;
+        }
+      }
+      any = true;
     }
+    if (!any) footprints[k] = undefined;
     if (!roots.length) continue;
-
-    // Preserve the gap around any part beside, above or below the pad.
-    const clearance = new Uint8Array(SIZE);
-    for (let j = Math.max(0, k - gap); j <= k + gap; j++) {
-      rasterizePolysToGrid(polys[j], model, scale);
-      for (let i = 0; i < SIZE; i++) clearance[i] |= model[i];
-    }
-    if (k > 0) rasterizePolysToGrid(polys[k - gap - 1], below, scale);
-    widenBase(cells, roots, clearance, k > 0 ? below : null);
+    excludePart(k);
+    widenBase(cells, roots, clearance, landing ?? null);
   }
   return footprints;
 }

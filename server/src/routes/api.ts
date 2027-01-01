@@ -46,7 +46,7 @@ import {
   SlicerError,
   validateSliceSettings,
 } from '../slicer/slicerErrors.js';
-import { getJobGcode, sliceModelBuffer, type SliceExecutionOptions } from '../slicer/slicerService.js';
+import { checkPrintability, getJobGcode, sliceModelBuffer, type SliceExecutionOptions } from '../slicer/slicerService.js';
 import { computeMeshStats, meshToBinaryStl, parseModelBuffer, transformMesh } from '../slicer/stlParser.js';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_MODEL_FILE_BYTES } });
@@ -271,7 +271,10 @@ export function createApiRouter(
   });
 
   // --- Slicing ---
-  router.post('/slice', upload.single('file'), async (req, res) => {
+  router.post('/slice', upload.single('file'), (req, res) => handleModel(req, res, sliceModelBuffer));
+  router.post('/printability', upload.single('file'), (req, res) => handleModel(req, res, checkPrintability));
+
+  async function handleModel(req: Request, res: Response, run: typeof checkPrintability) {
     const abortController = new AbortController();
     const onClientDisconnect = () => {
       if (!res.writableEnded) {
@@ -344,7 +347,7 @@ export function createApiRouter(
 
       const mergedSettings = createSliceSettings(presetRaw as PrintPresetId, materialRaw as MaterialId, rawSettings);
       const settings = validateSliceSettings(mergedSettings);
-      const result = await sliceModelBuffer(modelBuffer, originalName, settings, {
+      const result = await run(modelBuffer, originalName, settings, {
         ...options.sliceOptions,
         signal: abortController.signal,
       });
@@ -364,7 +367,7 @@ export function createApiRouter(
       res.off('close', onClientDisconnect);
       req.off('aborted', onClientDisconnect);
     }
-  });
+  }
 
   router.get('/slice/:jobId/gcode', (req, res) => {
     const found = getJobGcode(req.params.jobId);

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useId, useRef } from 'react';
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -10,6 +10,7 @@ interface ConfirmDialogProps {
 }
 
 export function ConfirmDialog({ open, title, message, confirmLabel, onCancel, onConfirm }: ConfirmDialogProps) {
+  const titleId = useId();
   const ref = useRef<HTMLDialogElement>(null);
 
   useEffect(() => {
@@ -23,7 +24,7 @@ export function ConfirmDialog({ open, title, message, confirmLabel, onCancel, on
     <dialog
       ref={ref}
       className="dialog-narrow"
-      aria-labelledby="confirm-title"
+      aria-labelledby={titleId}
       onClose={() => {
         const rv = ref.current?.returnValue;
         if (ref.current) ref.current.returnValue = '';
@@ -31,7 +32,7 @@ export function ConfirmDialog({ open, title, message, confirmLabel, onCancel, on
         else onCancel();
       }}
     >
-      <h1 id="confirm-title">{title}</h1>
+      <h1 id={titleId}>{title}</h1>
       <p className="field-hint" style={{ fontSize: '0.96rem', color: 'var(--ink)' }}>{message}</p>
       <form method="dialog" className="dialog-actions">
         <button type="submit" value="cancel" className="btn btn-soft" autoFocus>Cancel</button>

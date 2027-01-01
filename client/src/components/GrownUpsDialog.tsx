@@ -1,3 +1,4 @@
+import { PrintabilityControls } from './PrintabilityControls';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
@@ -41,6 +42,7 @@ import type {
   GeminiThinkingLevel,
   MaterialId,
   MeshStats,
+  PrintabilityCheck,
   PrintPresetId,
   PrinterStatus,
   SliceResult,
@@ -61,6 +63,8 @@ interface GrownUpsDialogProps {
 
   // Slicer & Model
   stats: MeshStats | null;
+  check: PrintabilityCheck | null;
+  checkError: string | null;
   sliceSettings: SliceSettings;
   onSliceSettingsChange: (patch: Partial<SliceSettings>) => void;
   onPresetChange: (preset: PrintPresetId) => void;
@@ -141,6 +145,8 @@ export function GrownUpsDialog({
   onUiModeChange,
   onOpenQr,
   stats,
+  check,
+  checkError,
   sliceSettings,
   onSliceSettingsChange,
   onPresetChange,
@@ -333,9 +339,7 @@ export function GrownUpsDialog({
   const estGrams = sliceResult?.filamentGrams ?? Number(((stats?.volumeCm3 ?? 8) * 0.62 * MATERIALS[sliceSettings.material].densityGcm3).toFixed(1));
   const estMeters = sliceResult ? (sliceResult.filamentMm / 1000).toFixed(2) : (estGrams / 3.0).toFixed(2);
   const estCost = sliceResult ? sliceResult.filamentCostUsd.toFixed(2) : ((estGrams / 1000) * 20).toFixed(2);
-  const fits = sliceResult?.fitsBed ?? stats?.fitsBed ?? true;
-  const overhang = sliceResult?.overhangPercent ?? stats?.overhangPercent ?? 0;
-  const dims = sliceResult?.dimensionsMm ?? stats?.dimensionsMm ?? { x: 0, y: 0, z: 0 };
+  const fits = check?.fitsBed ?? stats?.fitsBed ?? true;
 
   const isBusyPrinting =
     printerStatus?.stateText === 'Printing' ||
@@ -450,13 +454,9 @@ export function GrownUpsDialog({
                 <span className="stat-val">${estCost}</span>
               </div>
             </div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.4rem', fontSize: '0.82rem', fontWeight: 700, color: 'var(--ink-muted)' }}>
-              <span className="mono">Size: {dims.x} × {dims.y} × {dims.z} mm</span>
-              <span className={`badge ${overhang > 12 && !sliceSettings.supports ? 'warn' : 'ok'}`} style={{ fontSize: '0.74rem' }}>
-                {overhang > 12 && !sliceSettings.supports ? `${overhang}% overhangs` : 'Easy print'}
-              </span>
-            </div>
           </div>
+
+          <PrintabilityControls settings={sliceSettings} onChange={onSliceSettingsChange} stats={stats} check={check} checkError={checkError} />
 
           {sliceResult && (
             <div className="grownups-layer-summary">
@@ -476,11 +476,6 @@ export function GrownUpsDialog({
                   <Layers size={15} aria-hidden="true" /> Inspect Layers in 3D
                 </button>
               </div>
-              {sliceResult.warnings.length > 0 && (
-                <div style={{ background: 'var(--amber-soft)', color: '#7a4900', padding: '0.5rem 0.7rem', borderRadius: 10, fontSize: '0.82rem', fontWeight: 600 }}>
-                  {sliceResult.warnings[0]}
-                </div>
-              )}
             </div>
           )}
 
@@ -534,28 +529,7 @@ export function GrownUpsDialog({
             </span>
           </div>
 
-          <div className="btn-grid-2">
-            <label className="check-row" style={{ background: 'var(--bg-soft)', padding: '0 0.7rem', borderRadius: 12, border: '1.5px solid var(--border-warm)' }}>
-              <input type="checkbox" checked={sliceSettings.brim} onChange={(e) => onSliceSettingsChange({ brim: e.target.checked })} />
-              Extra Grip Brim
-            </label>
-            <label className="check-row" style={{ background: 'var(--bg-soft)', padding: '0 0.7rem', borderRadius: 12, border: '1.5px solid var(--border-warm)' }}>
-              <input type="checkbox" checked={sliceSettings.supports} onChange={(e) => onSliceSettingsChange({ supports: e.target.checked })} />
-              Supports
-            </label>
-          </div>
-
-          <div className="field" style={{ background: 'var(--bg-soft)', padding: '0.75rem', borderRadius: 14, border: '1.5px solid var(--border-warm)', gap: '0.5rem' }}>
-            <span className="field-legend">Model Position &amp; Size ({Math.round(sliceSettings.scale * 100)}%)</span>
-            <input
-              type="range"
-              aria-label="Model size percent"
-              min={0.25}
-              max={2.0}
-              step={0.05}
-              value={sliceSettings.scale}
-              onChange={(e) => onSliceSettingsChange({ scale: Number(e.target.value) })}
-            />
+          <div className="field">
             <div className="btn-row">
               <button type="button" className="btn btn-soft" onClick={onCenter}><Crosshair size={15} aria-hidden="true" /> Center</button>
               <button type="button" className="btn btn-soft" onClick={onAutoFit}><Maximize2 size={15} aria-hidden="true" /> Auto-Fit</button>

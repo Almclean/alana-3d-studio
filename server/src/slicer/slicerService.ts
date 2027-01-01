@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { SliceResult, SliceSettings } from '../../../shared/types.js';
+import type { PrintabilityCheck, SliceResult, SliceSettings } from '../../../shared/types.js';
 import { JOBS_DIR, loadSettings } from '../config/settingsStore.js';
 import { sanitizeTinaFilename } from '../config/tina2PlusProfile.js';
 import {
@@ -204,11 +204,42 @@ function acquireSlot(
 }
 
 export async function sliceModelBuffer(
+  modelBuffer: Buffer, originalName: string, settings: SliceSettings, options: SliceExecutionOptions = {},
+): Promise<SliceResult> {
+  const result = await runWorker('slice', modelBuffer, originalName, settings, options);
+  if (!('jobId' in result)) throw new SlicerError('Missing slice result.', 500, 'WORKER_ERROR');
+  return result;
+}
+
+export function checkPrintability(
+  modelBuffer: Buffer, originalName: string, settings: SliceSettings, options: SliceExecutionOptions = {},
+): Promise<PrintabilityCheck> {
+  return runWorker('check', modelBuffer, originalName, settings, options);
+}
+
+type WorkerSuccess = Exclude<SliceWorkerResponse, { type: 'error' }>;
+
+function workerSettings() {
+  // Extract ONLY non-secret slicer fields from settings — never pass API keys to workers
+  const fullSettings = loadSettings();
+  return {
+    machineType: fullSettings.machineType,
+    customStartGcode: fullSettings.customStartGcode,
+    customEndGcode: fullSettings.customEndGcode,
+    useSampleOverrides: fullSettings.useSampleOverrides,
+    spoolCostPerKgUsd: fullSettings.spoolCostPerKgUsd,
+    slicerPreference: fullSettings.slicerPreference,
+    externalSlicerPath: fullSettings.externalSlicerPath,
+  };
+}
+
+async function runWorker(
+  operation: 'slice' | 'check',
   modelBuffer: Buffer,
   originalName: string,
   rawSettings: SliceSettings,
   options: SliceExecutionOptions = {},
-): Promise<SliceResult> {
+): Promise<SliceResult | PrintabilityCheck> {
   if (!modelBuffer || modelBuffer.length === 0) {
     throw new ModelValidationError('No 3D model data provided to slice.', 400);
   }
@@ -221,7 +252,7 @@ export async function sliceModelBuffer(
   }
 
   const settings = validateSliceSettings(rawSettings);
-  fs.mkdirSync(JOBS_DIR, { recursive: true });
+  const appSettings = operation === 'slice' ? workerSettings() : undefined;
 
   const jobId = crypto.randomBytes(6).toString('hex');
   const filename = sanitizeTinaFilename(originalName);
@@ -235,24 +266,12 @@ export async function sliceModelBuffer(
   const gcodeTempPath = path.join(JOBS_DIR, `${jobId}.gcode.tmp`);
   const gcodeFinalPath = path.join(JOBS_DIR, `${jobId}.gcode`);
 
-  // Extract ONLY non-secret slicer fields from settings — never pass API keys to workers
-  const fullSettings = loadSettings();
-  const workerAppSettings = {
-    machineType: fullSettings.machineType,
-    customStartGcode: fullSettings.customStartGcode,
-    customEndGcode: fullSettings.customEndGcode,
-    useSampleOverrides: fullSettings.useSampleOverrides,
-    spoolCostPerKgUsd: fullSettings.spoolCostPerKgUsd,
-    slicerPreference: fullSettings.slicerPreference,
-    externalSlicerPath: fullSettings.externalSlicerPath,
-  };
-
   console.log(
-    `[slicer] start job=${jobId} file="${safeLogName}" bytes=${modelBuffer.length} preset=${settings.preset} layerHeight=${settings.layerHeight} supports=${settings.supports} timeoutMs=${timeoutMs} active=${activeCount} queued=${waitQueue.length}`,
+    `[slicer] start ${operation} job=${jobId} file="${safeLogName}" bytes=${modelBuffer.length} preset=${settings.preset} layerHeight=${settings.layerHeight} supports=${settings.supports ?? 'auto'} timeoutMs=${timeoutMs} active=${activeCount} queued=${waitQueue.length}`,
   );
 
   try {
-    const workerOutcome = await new Promise<Extract<SliceWorkerResponse, { type: 'result' }>>((resolve, reject) => {
+    const workerOutcome = await new Promise<WorkerSuccess>((resolve, reject) => {
       if (options.signal?.aborted) {
         reject(new SliceCancelledError());
         return;
@@ -302,7 +321,7 @@ export async function sliceModelBuffer(
         reject(err);
       };
 
-      const finishResolve = (res: Extract<SliceWorkerResponse, { type: 'result' }>) => {
+      const finishResolve = (res: WorkerSuccess) => {
         if (settled) return;
         settled = true;
         cleanup();
@@ -343,7 +362,7 @@ export async function sliceModelBuffer(
       child.on('message', (msg: unknown) => {
         const resp = msg as SliceWorkerResponse | undefined;
         if (!resp || typeof resp !== 'object') return;
-        if (resp.type === 'result') {
+        if (resp.type === 'result' || resp.type === 'check') {
           finishResolve(resp);
           return;
         }
@@ -390,13 +409,11 @@ export async function sliceModelBuffer(
       });
 
       const request: SliceWorkerRequest = {
-        type: 'slice',
+        ...(appSettings ? { type: 'slice', appSettings, gcodeTempPath } : { type: 'check' }),
         jobId,
         modelBuffer: new Uint8Array(modelBuffer.buffer, modelBuffer.byteOffset, modelBuffer.byteLength),
         originalName,
         settings,
-        appSettings: workerAppSettings,
-        gcodeTempPath,
         maxTriangles,
         timeoutMs,
       };
@@ -415,6 +432,10 @@ export async function sliceModelBuffer(
       }
     });
 
+    if (workerOutcome.type === 'check') {
+      const { type, ...check } = workerOutcome;
+      return check;
+    }
     if (!fs.existsSync(gcodeTempPath)) {
       throw new SlicerError('Slicer worker completed without producing G-code.', 500, 'WORKER_ERROR');
     }
@@ -446,6 +467,7 @@ export async function sliceModelBuffer(
       fitsBed: workerOutcome.fitsBed,
       overhangPercent: workerOutcome.overhangPercent,
       warnings: workerOutcome.warnings,
+      printability: workerOutcome.printability,
       slicerEngine: workerOutcome.slicerEngine,
       preview: workerOutcome.preview,
     };

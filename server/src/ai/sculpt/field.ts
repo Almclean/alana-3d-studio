@@ -1,3 +1,4 @@
+import type { standingBase } from '../../../sculpt-sandbox/stand.js';
 import { Euler, Matrix4 } from 'three';
 import type { SculptLayer, SculptPart, Vec3 } from '../../../../shared/types.js';
 
@@ -275,7 +276,7 @@ function modified(brushes: Brush[], mods: Modifier[], x: number, y: number, z: n
   return d;
 }
 
-export function prepareField(parts: SculptPart[], layers: SculptLayer[] = []) {
+export function prepareField(parts: SculptPart[], layers: SculptLayer[] = [], stand?: ReturnType<typeof standingBase>) {
   const min: Vec3 = [Infinity, Infinity, Infinity], max: Vec3 = [-Infinity, -Infinity, -Infinity];
   let padding = 0;
   const brushes = parts.map(p => {
@@ -303,11 +304,22 @@ export function prepareField(parts: SculptPart[], layers: SculptLayer[] = []) {
     const distance = p.mirrorX ? (x: number, y: number, z: number) => Math.min(sample(x, y, z), sample(-x, y, z)) : sample;
     return { distance, union, subtract, k };
   });
+  if (stand) {
+    for (let i = 0; i < 3; i++) {
+      min[i] = Math.min(min[i], stand.min[i]);
+      max[i] = Math.max(max[i], stand.max[i]);
+    }
+    padding = Math.max(padding, 1);
+  }
   const mods = layers.map(modifier);
   for (const mod of mods) padding += mod.bound;
+  // Apply the stand last, outside any procedural cuts, grooves or warps.
+  const distance = (x: number, y: number, z: number) => {
+    const d = modified(brushes, mods, x, y, z);
+    return stand ? smin(d, stand.distance(x, y, z), 1) : d;
+  };
   return {
-    min, max, padding,
-    distance: (x: number, y: number, z: number) => modified(brushes, mods, x, y, z),
+    min, max, padding, distance,
     block(x: number, y: number, z: number, radius: number, floor: number): Distance | null {
       const active: Brush[] = [];
       // Expand the query ball by maximum movement, not a guessed gradient.
@@ -322,6 +334,9 @@ export function prepareField(parts: SculptPart[], layers: SculptLayer[] = []) {
         reach += l.bound;
       }
       const d = evaluate(brushes, x, y, z, reach, active);
+      if (stand && stand.distance(x, y, z) <= radius + 1) {
+        return (x, y, z) => Math.max(smin(modified(active, local, x, y, z), stand.distance(x, y, z), 1), floor - y);
+      }
       if (Math.abs(Math.max(d, floor - y)) > reach) return null;
       return local.length
         ? (x, y, z) => Math.max(modified(active, local, x, y, z), floor - y)

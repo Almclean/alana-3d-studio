@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { FolderOpen, Settings, SlidersHorizontal, Sparkles, Tablet, Wand2 } from 'lucide-react';
 import {
@@ -16,7 +16,7 @@ import type {
   Blueprint3D,
   LibraryItem,
   MaterialId,
-  MeshStats,
+  PrintabilityCheck,
   PrintPresetId,
   PrinterStatus,
   SliceResult,
@@ -25,6 +25,7 @@ import type {
   Vec3,
 } from '@shared/types';
 import { api } from './lib/api';
+import { modelSettings, printDecision } from './lib/printability';
 import { loadStudioFont } from './lib/fonts';
 import { computeGeometryStats, parseModelFileToGeometry } from './lib/meshUtils';
 import { AiMakerPanel } from './components/AiMakerPanel';
@@ -76,7 +77,6 @@ export function App() {
   const [currentBlueprint, setCurrentBlueprint] = useState<Blueprint3D | null>(null);
   const [currentPrompt, setCurrentPrompt] = useState('Cute cat wearing a crown');
   const [filamentColor, setFilamentColor] = useState('#FF5A5F');
-  const [stats, setStats] = useState<MeshStats | null>(null);
 
   // Voxel interactive state
   const [voxels, setVoxels] = useState<Vec3[]>(DEFAULT_VOXELS);
@@ -93,6 +93,13 @@ export function App() {
   // Slice & Printer state
   const [sliceSettings, setSliceSettings] = useState<SliceSettings>(() => createSliceSettings('balanced', 'PLA'));
   const [sliceResult, setSliceResult] = useState<SliceResult | null>(null);
+  const [preCheck, setPreCheck] = useState<PrintabilityCheck | null>(null);
+  const [checkError, setCheckError] = useState<string | null>(null);
+  const [pendingPrint, setPendingPrint] = useState<{ jobId: string; startPrint: boolean } | null>(null);
+  const check = sliceResult ?? preCheck;
+  const stlBytes = useMemo(() => geometry && geometryToBinaryStl(geometry), [geometry]);
+  const stats = useMemo(() => geometry && computeGeometryStats(geometry, sliceSettings.scale, sliceSettings.rotationZ),
+    [geometry, sliceSettings.scale, sliceSettings.rotationZ]);
   const [sliceError, setSliceError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'solid' | 'layers'>('solid');
   const [slicing, setSlicing] = useState(false);
@@ -152,7 +159,7 @@ export function App() {
     sendingRef.current = sending;
   }, [sending]);
 
-  const replaceGeometry = useCallback((nextGeo: THREE.BufferGeometry, scaleForStats = sliceSettings.scale) => {
+  const replaceGeometry = useCallback((nextGeo: THREE.BufferGeometry) => {
     if (sliceAbortRef.current) {
       sliceAbortRef.current.abort();
       sliceAbortRef.current = null;
@@ -163,11 +170,11 @@ export function App() {
     }
     activeGeoRef.current = nextGeo;
     setGeometry(nextGeo);
-    setStats(computeGeometryStats(nextGeo, scaleForStats));
+    setSliceSettings(s => ({ ...s, scale: 1, rotationZ: 0 }));
     setSliceResult(null);
     setSliceError(null);
     setViewMode('solid');
-  }, [sliceSettings.scale]);
+  }, []);
 
   const applyBlueprint = useCallback(async (bp: Blueprint3D, source: LibraryItem['source'] = 'creator') => {
     try {
@@ -187,8 +194,7 @@ export function App() {
       setModelSource(source);
       setCurrentBlueprint(bp);
       if (bp.suggestedColor) setFilamentColor(bp.suggestedColor);
-      setSliceSettings((s) => ({ ...s, scale: 1, rotationZ: 0 }));
-      replaceGeometry(geo, 1);
+      replaceGeometry(geo);
     } catch (e) {
       pushToast(e instanceof Error ? e.message : 'Could not build 3D shape', 'error');
     }
@@ -221,13 +227,33 @@ export function App() {
     return () => window.clearInterval(id);
   }, []);
 
-  // Recompute mesh stats when scale changes
+  // Never reuse a preview, approval or in-flight result for different settings.
+  useLayoutEffect(() => {
+    sliceAbortRef.current?.abort();
+    setSliceResult(null);
+    setSliceError(null);
+    setPreCheck(null);
+    setCheckError(null);
+    setPendingPrint(null);
+    setViewMode('solid');
+  }, [geometry, sliceSettings]);
+
   useEffect(() => {
-    if (geometry) {
-      setStats(computeGeometryStats(geometry, sliceSettings.scale));
-      setSliceResult(null);
-    }
-  }, [sliceSettings.scale, geometry]);
+    if (!stlBytes || slicing || sliceResult) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await api.checkPrintability(stlBytes, modelTitle + '.stl', sliceSettings, controller.signal);
+        if (!controller.signal.aborted) setPreCheck(result);
+      } catch (err) {
+        if (!controller.signal.aborted) setCheckError(err instanceof Error ? err.message : 'Could not check this model.');
+      }
+    }, 300);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [stlBytes, modelTitle, sliceSettings, slicing, sliceResult]);
 
   const applyVoxelList = useCallback((nextVoxels: Vec3[], nextSize: number, title = 'Voxel Creation') => {
     setVoxels(nextVoxels);
@@ -280,8 +306,7 @@ export function App() {
       setModelSource('ai');
       setCurrentBlueprint(null);
       setFilamentColor(res.sculpt.suggestedColor);
-      setSliceSettings(s => ({ ...s, scale: 1, rotationZ: 0 }));
-      replaceGeometry(geo, 1);
+      replaceGeometry(geo);
     } else if (res.mode === 'blueprint' && res.blueprint) {
       await applyBlueprint(res.blueprint, 'ai');
     } else if (res.mode === 'voxel' && res.voxel) {
@@ -307,7 +332,7 @@ export function App() {
             const geo = parseModelFileToGeometry(buf, `${st.title}.stl`);
             setModelTitle(st.title);
             setModelSource('ai');
-            replaceGeometry(geo, 1);
+            replaceGeometry(geo);
             void api.listLibrary().then(setLibraryItems);
             pushToast(`Finished sculpting "${st.title}"!`, 'success');
             return;
@@ -437,7 +462,7 @@ export function App() {
   }, [clearAiTimers, pushToast, handleAiResult]);
 
   const handleSlice = async (opts?: { silentErrors?: boolean; onError?: (msg: string) => void; switchToLayers?: boolean }): Promise<SliceResult | null> => {
-    if (!geometry) {
+    if (!stlBytes) {
       const msg = 'Create or load a 3D model first!';
       setSliceError(msg);
       opts?.onError?.(msg);
@@ -452,7 +477,6 @@ export function App() {
     setSliceError(null);
     setSlicing(true);
     try {
-      const stlBytes = geometryToBinaryStl(geometry);
       const res = await api.sliceStl(stlBytes, `${modelTitle}.stl`, sliceSettings, controller.signal);
       if (controller.signal.aborted) return null;
       setSliceResult(res);
@@ -460,7 +484,8 @@ export function App() {
       if (opts?.switchToLayers !== false) {
         setViewMode('layers');
       }
-      pushToast(`Sliced ${res.layerCount} layers cleanly for Tina 2 Plus v3!`, 'success');
+      if (res.printability.riskLevel === 'high') pushToast(res.warnings[0], 'error');
+      else pushToast(`Sliced ${res.layerCount} layers for Tina 2 Plus v3!`, 'success');
       return res;
     } catch (e) {
       if (controller.signal.aborted || (e instanceof Error && e.name === 'AbortError')) {
@@ -478,6 +503,14 @@ export function App() {
       }
     }
   };
+
+  const sendSlice = (sliced: SliceResult, startPrint: boolean) => upload.startUpload({
+    jobId: sliced.jobId,
+    filename: sliced.filename,
+    startPrint,
+    nozzleTemp: sliceSettings.nozzleTemp,
+    bedTemp: sliceSettings.bedTemp,
+  });
 
   const handleSliceAndSend = async (startPrint = true) => {
     if (upload.session?.active) {
@@ -506,13 +539,16 @@ export function App() {
       }
     }
 
-    await upload.startUpload({
-      jobId: sliced.jobId,
-      filename: sliced.filename,
-      startPrint,
-      nozzleTemp: sliceSettings.nozzleTemp,
-      bedTemp: sliceSettings.bedTemp,
-    });
+    // Both print buttons go through the final job's assessment, even if the
+    // live check was cancelled, unavailable or still running.
+    const decision = printDecision(sliced);
+    if (decision !== 'send') {
+      upload.clearSlicing();
+      if (decision === 'block') pushToast(sliced.warnings[0], 'error');
+      else setPendingPrint({ jobId: sliced.jobId, startPrint });
+      return;
+    }
+    await sendSlice(sliced, startPrint);
   };
 
   const handleCancelUploadModal = () => {
@@ -589,8 +625,7 @@ export function App() {
       setModelDesc('Imported 3D file auto-fitted to the Tina 2 Plus v3 bed');
       setModelSource('upload');
       setCurrentBlueprint(null);
-      setSliceSettings((s) => ({ ...s, scale: 1, rotationZ: 0 }));
-      replaceGeometry(geo, 1);
+      replaceGeometry(geo);
       pushToast(`Loaded "${cleanName}" and centered on PEI plate!`, 'success');
     } catch (e) {
       pushToast(e instanceof Error ? e.message : 'Could not open 3D file', 'error');
@@ -610,8 +645,7 @@ export function App() {
         setFilamentColor(item.color);
         setModelSource(item.source);
         setCurrentBlueprint(null);
-        setSliceSettings((s) => ({ ...s, scale: 1, rotationZ: 0 }));
-        replaceGeometry(geo, 1);
+        replaceGeometry(geo);
       }
       pushToast(`Loaded "${item.title}"!`, 'info');
     } catch (e) {
@@ -623,9 +657,10 @@ export function App() {
     if (!geometry) return;
     geometry.computeBoundingBox();
     const bb = geometry.boundingBox!;
-    const sx = bb.max.x - bb.min.x;
+    const turned = sliceSettings.rotationZ % 180 !== 0;
+    const sx = turned ? bb.max.z - bb.min.z : bb.max.x - bb.min.x;
     const sy = bb.max.y - bb.min.y;
-    const sz = bb.max.z - bb.min.z;
+    const sz = turned ? bb.max.x - bb.min.x : bb.max.z - bb.min.z;
     const ratio = Math.min(94 / Math.max(1, sx), 94 / Math.max(1, sy), 104 / Math.max(1, sz));
     setSliceSettings((s) => ({ ...s, scale: Number(Math.max(0.25, Math.min(2.0, ratio)).toFixed(2)) }));
   };
@@ -715,7 +750,7 @@ export function App() {
             onRotate90={handleRotate90}
             onAutoFit={handleAutoFit}
             onCenter={handleCenter}
-            fitsBed={stats?.fitsBed ?? true}
+            fitsBed={check?.fitsBed ?? stats?.fitsBed ?? true}
             preview={sliceResult?.preview ?? null}
             viewMode={viewMode}
             onViewModeChange={setViewMode}
@@ -750,15 +785,17 @@ export function App() {
             onUiModeChange={handleUiModeChange}
             onOpenQr={() => setQrOpen(true)}
             stats={stats}
+            check={check}
+            checkError={checkError}
             sliceSettings={sliceSettings}
             onSliceSettingsChange={(patch) => { setSliceError(null); setSliceSettings((s) => ({ ...s, ...patch })); }}
             onPresetChange={(preset: PrintPresetId) => {
               setSliceError(null);
-              setSliceSettings((s) => createSliceSettings(preset, s.material, { brim: s.brim, supports: s.supports, scale: s.scale, rotationZ: s.rotationZ }));
+              setSliceSettings((s) => createSliceSettings(preset, s.material, modelSettings(s)));
             }}
             onMaterialChange={(material: MaterialId) => {
               setSliceError(null);
-              setSliceSettings((s) => createSliceSettings(s.preset, material, { brim: s.brim, supports: s.supports, scale: s.scale, rotationZ: s.rotationZ }));
+              setSliceSettings((s) => createSliceSettings(s.preset, material, modelSettings(s)));
             }}
             sliceResult={sliceResult}
             sliceError={sliceError}
@@ -899,7 +936,7 @@ export function App() {
                 onRotate90={handleRotate90}
                 onAutoFit={handleAutoFit}
                 onCenter={handleCenter}
-                fitsBed={stats?.fitsBed ?? true}
+                fitsBed={check?.fitsBed ?? stats?.fitsBed ?? true}
                 preview={sliceResult?.preview ?? null}
                 viewMode={viewMode}
                 onViewModeChange={setViewMode}
@@ -917,15 +954,17 @@ export function App() {
 
             <PrintPanel
               stats={stats}
+              check={check}
+              checkError={checkError}
               settings={sliceSettings}
               onSettingsChange={(patch) => { setSliceError(null); setSliceSettings((s) => ({ ...s, ...patch })); }}
               onPresetChange={(preset: PrintPresetId) => {
                 setSliceError(null);
-                setSliceSettings((s) => createSliceSettings(preset, s.material, { brim: s.brim, supports: s.supports, scale: s.scale, rotationZ: s.rotationZ }));
+                setSliceSettings((s) => createSliceSettings(preset, s.material, modelSettings(s)));
               }}
               onMaterialChange={(material: MaterialId) => {
                 setSliceError(null);
-                setSliceSettings((s) => createSliceSettings(s.preset, material, { brim: s.brim, supports: s.supports, scale: s.scale, rotationZ: s.rotationZ }));
+                setSliceSettings((s) => createSliceSettings(s.preset, material, modelSettings(s)));
               }}
               sliceResult={sliceResult}
               sliceError={sliceError}
@@ -985,6 +1024,20 @@ export function App() {
             setLibraryItems((prev) => prev.filter((i) => i.id !== target.id));
             pushToast(`Removed "${target.title}"`, 'info');
           });
+        }}
+      />
+
+      <ConfirmDialog
+        open={!!pendingPrint && pendingPrint.jobId === sliceResult?.jobId}
+        title="High print risk • Ask a grown-up"
+        message={sliceResult?.warnings.join(' ') ?? ''}
+        confirmLabel="Print anyway"
+        onCancel={() => setPendingPrint(null)}
+        onConfirm={() => {
+          setPendingPrint(null);
+          if (pendingPrint && sliceResult?.jobId === pendingPrint.jobId && printDecision(sliceResult) === 'confirm') {
+            void sendSlice(sliceResult, pendingPrint.startPrint);
+          }
         }}
       />
 

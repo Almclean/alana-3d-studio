@@ -101,6 +101,17 @@ export function validateSliceSettings(settings: SliceSettings): SliceSettings {
   const bedTemp = assertFiniteRange(settings.bedTemp, 'bedTemp', 0, TINA2_PLUS_SPECS.maxBedTemp);
   const scale = assertFiniteRange(settings.scale ?? 1, 'scale', 0.05, 10);
   const rotationZ = assertFiniteRange(settings.rotationZ ?? 0, 'rotationZ', -3600, 3600);
+  for (const key of ['brim', 'supports'] as const) {
+    if (settings[key] !== undefined && typeof settings[key] !== 'boolean') {
+      throw new ModelValidationError(`Invalid ${key}. Choose true, false or omit for automatic.`);
+    }
+  }
+  if (settings.brimMode !== undefined && !['auto', 'on', 'off'].includes(settings.brimMode)) {
+    throw new ModelValidationError('Invalid brimMode. Choose auto, on or off.');
+  }
+  if (settings.addPlinth !== undefined && typeof settings.addPlinth !== 'boolean' && settings.addPlinth !== 'auto') {
+    throw new ModelValidationError('Invalid addPlinth. Choose true, false or auto.');
+  }
 
   return {
     preset: settings.preset as PrintPresetId,
@@ -113,8 +124,10 @@ export function validateSliceSettings(settings: SliceSettings): SliceSettings {
     fanPercent,
     nozzleTemp,
     bedTemp,
-    brim: Boolean(settings.brim),
-    supports: Boolean(settings.supports),
+    brim: settings.brim,
+    brimMode: settings.brimMode,
+    supports: settings.supports,
+    addPlinth: settings.addPlinth,
     scale,
     rotationZ,
   };

@@ -11,6 +11,7 @@ import type {
   GeminiModelsResponse,
   GeminiTestResult,
   LibraryItem,
+  PrintabilityCheck,
   PrinterStatus,
   PrinterUploadJobStatus,
   SliceResult,
@@ -54,6 +55,13 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
     throw new ApiRequestError(msg, res.status, { code, activeUploadId });
   }
   return res.json() as Promise<T>;
+}
+
+function sliceForm(stlBytes: Uint8Array, filename: string, settings: SliceSettings) {
+  const fd = new FormData();
+  fd.append('file', new Blob([new Uint8Array(stlBytes)], { type: 'model/stl' }), filename);
+  fd.append('settings', JSON.stringify(settings));
+  return fd;
 }
 
 export const api = {
@@ -109,14 +117,11 @@ export const api = {
       body: JSON.stringify({ apiKey }),
     }),
 
-  sliceStl: (stlBytes: Uint8Array, filename: string, settings: SliceSettings, signal?: AbortSignal) => {
-    const fd = new FormData();
-    const copy = new Uint8Array(stlBytes.byteLength);
-    copy.set(stlBytes);
-    fd.append('file', new Blob([copy], { type: 'model/stl' }), filename);
-    fd.append('settings', JSON.stringify(settings));
-    return jsonFetch<SliceResult>('/api/slice', { method: 'POST', body: fd, signal });
-  },
+  sliceStl: (bytes: Uint8Array, filename: string, settings: SliceSettings, signal?: AbortSignal) =>
+    jsonFetch<SliceResult>('/api/slice', { method: 'POST', body: sliceForm(bytes, filename, settings), signal }),
+
+  checkPrintability: (bytes: Uint8Array, filename: string, settings: SliceSettings, signal: AbortSignal) =>
+    jsonFetch<PrintabilityCheck>('/api/printability', { method: 'POST', body: sliceForm(bytes, filename, settings), signal }),
 
   listLibrary: () => jsonFetch<LibraryItem[]>('/api/library'),
   getLibraryStl: async (id: string): Promise<ArrayBuffer> => {

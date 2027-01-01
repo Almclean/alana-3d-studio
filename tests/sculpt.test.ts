@@ -14,6 +14,7 @@ import { SCULPT_SYSTEM_PROMPT, SCULPT_JSON_PROMPT } from '../server/dist/server/
 import { sanitizeSculpt } from '../server/dist/server/src/ai/sculpt/schema.js';
 import { composeOfflineSculpt } from '../server/dist/server/src/ai/sculpt/templates.js';
 import { createApp } from '../server/dist/server/src/index.js';
+import { islands, sliceTrianglesAtZ } from '../server/dist/server/src/slicer/sections.js';
 import { getMeshBounds, meshToBinaryStl, parseBinaryStl, type ParsedMesh } from '../server/dist/server/src/slicer/stlParser.js';
 
 const origin: Vec3 = [0, 0, 0];
@@ -226,6 +227,25 @@ test('floating tangencies are reseated, and oversized designs are centered, boun
   }
 });
 
+test('SDF cleanup fuses four separate paws into one flat, rounded stand', () => {
+  for (const prompt of [SCULPT_SYSTEM_PROMPT, SCULPT_JSON_PROMPT]) {
+    assert.match(prompt, /solid rounded oval stand/);
+  }
+  const design = sanitizeSculpt({ flatBase: true, parts: [
+    { type: 'ellipsoid', position: [0, 18, 0], radii: [10, 8, 17] },
+    ...[-9, 9].map(z => ({ type: 'capsule', a: [6, 1, z], b: [6, 17, z], radius: 3, mirrorX: true })),
+  ] })!;
+  const mesh = compileSculpt(design);
+  assert.ok(checkPrintable(mesh) <= 2);
+  const indices = Array.from({ length: mesh.triangleCount }, (_, i) => i);
+  const section = (z: number) => islands(sliceTrianglesAtZ(mesh.positions, indices, z));
+  const bottom = section(0.24);
+  assert.equal(bottom.length, 1);
+  assert.ok(bottom[0].area > 400 && bottom[0].path.length > 20);
+  assert.equal(section(1.8).length, 1);
+  assert.equal(section(4).length, 4);
+});
+
 test('three full prompt examples are printable and the horse ring stays open', () => {
   const examples = SCULPT_JSON_PROMPT.split('\n').filter(line => line.startsWith('{"title"')).map(line => JSON.parse(line));
   assert.equal(examples.length, 3);
@@ -375,6 +395,9 @@ test('AI HTTP routes serve temporary clay STLs, cancel workers, slice in Clipper
     assert.equal(sliceRes.status, 200);
     const slice = await sliceRes.json() as SliceResult;
     assert.equal(slice.slicerEngine, 'builtin');
+    assert.equal(slice.printability.metrics.islandCount, 1);
+    assert.ok(slice.printability.metrics.contactAreaMm2 > 400);
+    assert.ok(slice.printability.autoApplied.includes('supports'));
     assert.ok(slice.fitsBed && slice.filamentMm > 0 && slice.layerCount > 300);
     assert.ok(slice.preview.layers.length > 100 && slice.preview.layers.every(l => l.walls.length > 0));
     const gcode = await (await fetch(base + '/api/slice/' + slice.jobId + '/gcode')).text();

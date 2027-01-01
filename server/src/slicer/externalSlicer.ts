@@ -3,10 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { SliceSettings } from '../../../shared/types.js';
+import type { Printability, SliceSettings } from '../../../shared/types.js';
 import { MATERIALS } from '../../../shared/presets.js';
 import { detectExternalSlicer } from '../config/settingsStore.js';
-import { buildEndGcode, buildStartGcode } from '../config/tina2PlusProfile.js';
+import { buildEndGcode, buildStartGcode, firstLayerTemperature } from '../config/tina2PlusProfile.js';
 import { parseGcodeToPreview } from './gcodeAnalyzer.js';
 import { computeMeshStats, meshToBinaryStl, type ParsedMesh } from './stlParser.js';
 
@@ -15,7 +15,7 @@ const execFileAsync = promisify(execFile);
 export async function sliceWithExternal(
   mesh: ParsedMesh,
   settings: SliceSettings,
-  options: { binPath?: string; machineType: string; customStartGcode?: string; customEndGcode?: string; spoolCostPerKgUsd?: number; timeoutMs?: number },
+  options: { printability: Printability; binPath?: string; machineType: string; customStartGcode?: string; customEndGcode?: string; spoolCostPerKgUsd?: number; timeoutMs?: number },
 ) {
   const bin = detectExternalSlicer(options.binPath);
   if (!bin) throw new Error('No external slicer (PrusaSlicer / OrcaSlicer / CuraEngine) found.');
@@ -45,10 +45,15 @@ export async function sliceWithExternal(
       `infill_speed = ${settings.printSpeed}`,
       `travel_speed = ${settings.travelSpeed}`,
       `temperature = ${Math.round(settings.nozzleTemp)}`,
-      `first_layer_temperature = ${Math.round(settings.nozzleTemp)}`,
+      `first_layer_temperature = ${firstLayerTemperature(settings)}`,
+      `first_layer_speed = ${Math.min(20, settings.printSpeed)}`,
+      'disable_fan_first_layers = 2',
+      'full_fan_speed_layer = 4',
+      `max_fan_speed = ${settings.fanPercent}`,
+      `min_fan_speed = ${settings.fanPercent}`,
       `bed_temperature = ${Math.round(settings.bedTemp)}`,
       `first_layer_bed_temperature = ${Math.round(settings.bedTemp)}`,
-      `brim_width = ${settings.brim ? 3 : 0}`,
+      `brim_width = ${options.printability.safeguards.brimWidthMm}`,
       `support_material = ${settings.supports ? 1 : 0}`,
       `start_gcode = ;MachineType:${options.machineType}\\n${startBlock}`,
       `end_gcode = ${endBlock}`,
@@ -73,7 +78,8 @@ export async function sliceWithExternal(
       dimensionsMm: stats.dimensionsMm,
       fitsBed: stats.fitsBed,
       overhangPercent: stats.overhangPercent,
-      warnings: stats.fitsBed ? [] : ['Model exceeds Tina 2 Plus v3 bed size (100 × 110 × 100 mm).'],
+      printability: options.printability,
+      warnings: options.printability.warnings,
       preview: parsed.preview,
       engine: (/orca/i.test(bin) ? 'orcaslicer' : 'prusaslicer') as 'orcaslicer' | 'prusaslicer',
     };

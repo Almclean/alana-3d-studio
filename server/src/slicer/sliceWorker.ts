@@ -1,6 +1,7 @@
 import fs from 'node:fs';
-import type { LayerPreviewData, SliceResult, SliceSettings } from '../../../shared/types.js';
-import { sliceWithBuiltin } from './builtinSlicer.js';
+import type { PrintabilityCheck, SliceResult, SliceSettings } from '../../../shared/types.js';
+import { emitBuiltin } from './builtinSlicer.js';
+import { prepareSlice } from './printability.js';
 import { sliceWithExternal } from './externalSlicer.js';
 import { SlicerError, validateSliceSettings, type SlicerErrorCode } from './slicerErrors.js';
 import { parseModelBuffer, transformMesh } from './stlParser.js';
@@ -15,34 +16,18 @@ export interface SliceWorkerAppSettings {
   externalSlicerPath: string;
 }
 
-export interface SliceWorkerRequest {
-  type: 'slice';
+export type SliceWorkerRequest = {
   jobId: string;
   modelBuffer: Uint8Array;
   originalName: string;
   settings: SliceSettings;
-  appSettings: SliceWorkerAppSettings;
-  gcodeTempPath: string;
   maxTriangles: number;
   timeoutMs: number;
-}
+} & ({ type: 'check' } | { type: 'slice'; appSettings: SliceWorkerAppSettings; gcodeTempPath: string });
 
 export type SliceWorkerResponse =
-  | {
-      type: 'result';
-      triangleCount: number;
-      slicerEngine: SliceResult['slicerEngine'];
-      estimatedSeconds: number;
-      filamentMm: number;
-      filamentGrams: number;
-      filamentCostUsd: number;
-      layerCount: number;
-      dimensionsMm: { x: number; y: number; z: number };
-      fitsBed: boolean;
-      overhangPercent: number;
-      warnings: string[];
-      preview: LayerPreviewData;
-    }
+  | ({ type: 'result'; triangleCount: number } & Omit<SliceResult, 'jobId' | 'filename'>)
+  | ({ type: 'check' } & PrintabilityCheck)
   | {
       type: 'error';
       code: SlicerErrorCode;
@@ -103,6 +88,14 @@ async function handleSliceRequest(req: SliceWorkerRequest): Promise<void> {
     autoFitIfOversized: false,
   });
 
+  const plan = prepareSlice(mesh, settings);
+  if (req.type === 'check') {
+    const { dimensionsMm, fitsBed, overhangPercent } = plan.stats;
+    sendAndExit({ type: 'check', dimensionsMm, fitsBed, overhangPercent,
+      printability: plan.printability, warnings: plan.printability.warnings }, 0);
+    return;
+  }
+
   const slicerOptions = {
     machineType: req.appSettings.machineType,
     customStartGcode: req.appSettings.useSampleOverrides ? req.appSettings.customStartGcode : '',
@@ -115,7 +108,8 @@ async function handleSliceRequest(req: SliceWorkerRequest): Promise<void> {
 
   if (req.appSettings.slicerPreference === 'external') {
     try {
-      const ext = await sliceWithExternal(mesh, settings, {
+      const ext = await sliceWithExternal(plan.mesh, plan.settings, {
+        printability: plan.printability,
         ...slicerOptions,
         binPath: req.appSettings.externalSlicerPath,
         timeoutMs: req.timeoutMs,
@@ -123,11 +117,11 @@ async function handleSliceRequest(req: SliceWorkerRequest): Promise<void> {
       result = ext;
       slicerEngine = ext.engine;
     } catch {
-      result = sliceWithBuiltin(mesh, settings, slicerOptions);
+      result = emitBuiltin(plan, slicerOptions);
       result.warnings.push('External slicer unavailable — used built-in Tina 2 Plus slicer.');
     }
   } else {
-    result = sliceWithBuiltin(mesh, settings, slicerOptions);
+    result = emitBuiltin(plan, slicerOptions);
   }
 
   fs.writeFileSync(req.gcodeTempPath, result.gcode, 'utf8');
@@ -135,7 +129,7 @@ async function handleSliceRequest(req: SliceWorkerRequest): Promise<void> {
   sendAndExit(
     {
       type: 'result',
-      triangleCount: mesh.triangleCount,
+      triangleCount: plan.mesh.triangleCount,
       slicerEngine,
       estimatedSeconds: result.estimatedSeconds,
       filamentMm: result.filamentMm,
@@ -146,6 +140,7 @@ async function handleSliceRequest(req: SliceWorkerRequest): Promise<void> {
       fitsBed: result.fitsBed,
       overhangPercent: result.overhangPercent,
       warnings: result.warnings,
+      printability: result.printability,
       preview: result.preview,
     },
     0,
@@ -154,7 +149,7 @@ async function handleSliceRequest(req: SliceWorkerRequest): Promise<void> {
 
 process.once('message', (msg: unknown) => {
   const req = msg as SliceWorkerRequest | undefined;
-  if (!req || req.type !== 'slice') {
+  if (!req || (req.type !== 'slice' && req.type !== 'check')) {
     sendAndExit(
       {
         type: 'error',

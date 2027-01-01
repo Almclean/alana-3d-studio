@@ -75,11 +75,17 @@ export function buildGcodeHeader(meta: HeaderMeta): string[] {
   ];
 }
 
+export function firstLayerTemperature(settings: SliceSettings): number {
+  const boost = settings.material === 'PLA' && settings.nozzleTemp > 0 ? 5 : 0;
+  return Math.min(TINA2_PLUS_SPECS.maxNozzleTemp, Math.round(settings.nozzleTemp + boost));
+}
+
 export function buildStartGcode(settings: SliceSettings, customStart?: string): string[] {
+  const initialTemp = firstLayerTemperature(settings);
   if (customStart && customStart.trim().length > 0) {
     const replaced = customStart
       .replace(/\{nozzleTemp\}/gi, String(Math.round(settings.nozzleTemp)))
-      .replace(/\{material_print_temperature_layer_0\}/gi, String(Math.round(settings.nozzleTemp)))
+      .replace(/\{material_print_temperature_layer_0\}/gi, String(initialTemp))
       .replace(/\{bedTemp\}/gi, String(Math.round(settings.bedTemp)))
       .replace(/\{material_bed_temperature_layer_0\}/gi, String(Math.round(settings.bedTemp)));
     return stripToolIndexFromTempCommands(replaced).split(/\r?\n/);
@@ -97,7 +103,7 @@ export function buildStartGcode(settings: SliceSettings, customStart?: string): 
     'G90 ; Absolute positioning',
     'M82 ; Extruder in absolute mode',
     `M190 S${Math.round(settings.bedTemp)} ; Wait for bed temp`,
-    `M109 S${Math.round(settings.nozzleTemp)} ; Wait for nozzle temp`,
+    `M109 S${initialTemp} ; Wait for first-layer nozzle temp`,
     'G92 E0 ; Reset extruder position',
     'G1 X15 Y4 Z0.27 F2000 ; Move to front purge start',
     'G1 X85 Y4 Z0.27 E12 F1000 ; Draw purge line',

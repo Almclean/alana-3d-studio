@@ -727,7 +727,7 @@ export function Viewport3D({
               type="range"
               min={0.25}
               max={2.0}
-              step={0.05}
+              step={0.01}
               value={scale}
               style={{ width: 92 }}
               onChange={(e) => onScaleChange(Number(e.target.value))}

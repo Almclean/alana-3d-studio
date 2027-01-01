@@ -169,12 +169,16 @@ All keys are stored locally in `data/settings.json` (git-ignored — never commi
 
 ## Built-in slicer on the Tina 2 Plus v3
 
-In **Grown-ups → Slicer & Layers**, turn on **Supports** for models with steep overhangs. Supports and **Extra Grip Brim** remain separate options, both off by default. Re-slice a model to use the changes below. Previously saved G-code keeps its original toolpaths and temperatures.
+Use **Scale** in the print panel or **Grown-ups → Slicer & Layers** to check size, bed fit, contact and warnings before slicing. Both print buttons ask for adult confirmation on high-risk slices. Re-slice saved models to use these changes. Existing G-code keeps its old settings.
 
-- **Supports** use a closed 0.48 mm perimeter with ribs spaced 1.44 mm apart, alternating X and Y on successive layers. The slicer skips tiny isolated overhangs and builds posts at least 2.4 mm across, including the bead. It slows supports to at most 55 mm/s and uses the normal first-layer speed on the bed.
+- **Brim** defaults to Auto. A connected 5.88 mm brim helps models with under 400 mm² of contact, small islands or a height over twice the narrowest side. Check the warning if there is too little room for the full brim.
+- **Stand** adds a permanent 2.2 mm rounded base to the slice. Choose On or Auto for imported figurines with small or separate feet. The original STL stays unchanged. New clay figurines with separate feet get a merged base during sculpting.
+- **Supports** default to Auto. The slicer checks successive layers for steep slopes, unsupported bridges and sections that start in mid-air. Posts follow curved surfaces with a closed 0.48 mm perimeter and alternating ribs spaced 1.44 mm apart. Support speed is capped at 55 mm/s.
 - **Support feet** spread up to 1.44 mm on each side where there is room. The bed pad is solid even with Extra Grip Brim off. A support can also start on a solid part of the model. Side clearance and a vertical release gap of about 0.2 mm help the supports peel off. At Balanced quality this leaves one empty layer at each part contact.
 - **Travel** of 1 mm or more retracts 1.5 mm of filament at 35 mm/s and restores the same amount before extrusion resumes. The slicer prefers nearby ends of skin, infill and support lines to reduce trips across open air. It adds no Z-hop. A correction to polygon corners also keeps wall and skin paths from spiking out toward the bed edge.
-- **Balanced PLA** uses a 205 °C nozzle and 55 °C bed. The standard start sequence uses `M104 S150` during leveling, `M109 S205` for printing and `M107` for first-layer adhesion. Full cooling starts on the second layer (`;LAYER:1`, `M106 S255`). Quiet mode, other materials, explicit overrides and custom start/end scripts retain their own settings.
+- **Balanced PLA** starts at 20 mm/s with a 210 °C nozzle and 60 °C bed. The nozzle drops to 205 °C after layer 0. Print speeds ramp through 50%, 75% and 100% on layers 1–3. Cooling stays off for layers 0–1, reaches half the target on layer 2 and the full target on layer 3. Check custom start scripts for hard-coded temperatures or fan settings.
+
+`POST /api/printability` takes the same model and settings as `POST /api/slice` and returns the same built-in `printability` assessment without creating a job. Metrics distinguish projected contact within 0.05 mm of the bed, the first model section and the area enclosed by the outer wall. Unsupported distance is sampled on a 0.48 mm grid. Use `scale: 0.65` for 65%. Omit `brim` and `supports` for automatic protection. Explicit booleans are respected, and `brimMode` (`auto`, `on`, `off`) overrides `brim`. The optional `addPlinth` accepts `true`, `false` (default) or `"auto"`.
 
 Time estimates include the revised travel paths and retraction timing. They can be considerably shorter on models that previously generated stray wall and skin lines. Check **Slice & Preview Layers** before printing.
 
