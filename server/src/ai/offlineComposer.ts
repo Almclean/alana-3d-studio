@@ -1,13 +1,6 @@
+import { requestedName, wantsLettering } from '../../../shared/aiStyle.js';
 import { buildNameplateBlueprint } from '../../../shared/blueprintCompiler.js';
 import type { Blueprint3D, BlueprintPart, DoodleModel, Vec2, Vec3, VoxelModel } from '../../../shared/types.js';
-
-function pickQuotedName(prompt: string): string | null {
-  const q = prompt.match(/["']([A-Za-z0-9 !_-]{1,12})["']/);
-  if (q) return q[1].trim().toUpperCase();
-  const says = prompt.match(/\b(?:says|named|for|text)\s+([A-Za-z0-9]{1,10})\b/i);
-  if (says) return says[1].trim().toUpperCase();
-  return null;
-}
 
 function makeKittyParts(): BlueprintPart[] {
   return [
@@ -261,10 +254,10 @@ function makeSpinnerParts(): BlueprintPart[] {
 export function composeOfflineBlueprint(rawPrompt: string): Blueprint3D {
   const prompt = (rawPrompt || '').trim();
   const low = prompt.toLowerCase();
-  const quotedName = pickQuotedName(prompt);
+  const quotedName = requestedName(prompt);
 
   // Direct keychain/nameplate request
-  if ((low.includes('keychain') || low.includes('nameplate') || low.includes('nametag') || low.includes('name tag')) && !low.match(/\b(cat|dog|dino|robot|rocket|castle|owl|bear|bunny|unicorn)\b/)) {
+  if (wantsLettering(prompt) || (low.includes('keychain') && !/\b(cat|dog|dino|robot|rocket|castle|owl|bear|bunny|unicorn)\b/.test(low))) {
     const shape = low.includes('heart') ? 'heart' : low.includes('star') ? 'star' : low.includes('cloud') ? 'cloud' : low.includes('crown') ? 'crown' : 'pill';
     const charm = low.includes('heart') ? 'heart' : low.includes('crown') ? 'crown' : 'star';
     return buildNameplateBlueprint({
@@ -274,7 +267,7 @@ export function composeOfflineBlueprint(rawPrompt: string): Blueprint3D {
       width: 72,
       thickness: 3.6,
       textHeight: 2.6,
-      keychainLoop: !low.includes('nameplate'),
+      keychainLoop: !/name[ -]?plate/.test(low),
       charm,
     });
   }

@@ -2,6 +2,7 @@ import { MATERIALS } from '@shared/presets';
 import type {
   AiGenerateResponse,
   AiGenJobStatus,
+  AiStyle,
   AiJobStatus,
   AppSettingsPublic,
   AppSettingsUpdate,
@@ -74,18 +75,23 @@ export const api = {
 
   getNetworkInfo: () => jsonFetch<{ urls: string[]; primaryUrl: string; qrDataUrl: string }>('/api/network/info'),
 
-  aiGenerate: (prompt: string, style: 'blueprint' | 'voxel' | 'doodle', useMesh3d = false) =>
+  aiGenerate: (prompt: string, style: AiStyle, useMesh3d = false) =>
     jsonFetch<AiGenerateResponse>('/api/ai/generate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ prompt, style, useMesh3d }),
     }),
-  startAiJob: (prompt: string, style: 'blueprint' | 'voxel' | 'doodle', useMesh3d = false) =>
+  startAiJob: (prompt: string, style: AiStyle, useMesh3d = false) =>
     jsonFetch<{ jobId: string; job: AiGenJobStatus }>('/api/ai/generate-job', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ prompt, style, useMesh3d }),
     }),
+  getSculptStl: async (url: string) => {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error('Could not load the clay model. Please generate it again.');
+    return res.arrayBuffer();
+  },
   getAiGenJob: (jobId: string) => jsonFetch<AiGenJobStatus>(`/api/ai/gen/${jobId}`),
   cancelAiGenJob: (jobId: string) =>
     jsonFetch<AiGenJobStatus>(`/api/ai/gen/${jobId}/cancel`, { method: 'POST' }),

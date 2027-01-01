@@ -138,6 +138,34 @@ export interface Blueprint3D {
   parts: BlueprintPart[];
 }
 
+export type SculptOperation = 'smoothUnion' | 'union' | 'smoothSubtract' | 'subtract' | 'intersect';
+
+/** Y-up millimetres. Endpoints are in world coordinates. Euler angles are XYZ degrees. */
+export type SculptPart = {
+  name?: string;
+  op?: SculptOperation;
+  k?: number;
+  mirrorX?: boolean;
+} & (
+  | { type: 'capsule'; a: Vec3; b: Vec3; radius: number }
+  | { type: 'roundedCone'; a: Vec3; b: Vec3; r1: number; r2: number }
+  | ({ position: Vec3; rotation?: Vec3 } & (
+    | { type: 'ellipsoid'; radii: Vec3 }
+    | { type: 'sphere'; radius: number }
+    | { type: 'torus'; radius: number; tube: number }
+    | { type: 'roundedBox'; size: Vec3; radius: number }
+    | { type: 'cylinder' | 'cone'; height: number; radiusBottom: number; radiusTop: number }
+  ))
+);
+
+export interface SculptBlueprint {
+  title: string;
+  description: string;
+  suggestedColor: string;
+  flatBase: boolean;
+  parts: SculptPart[];
+}
+
 export interface VoxelModel {
   title: string;
   description: string;
@@ -296,11 +324,16 @@ export interface LibraryItem {
   blueprint?: Blueprint3D;
 }
 
+export type AiStyle = 'sculpt' | 'blueprint' | 'voxel' | 'doodle';
+
 export interface AiGenerateResponse {
-  mode: 'blueprint' | 'voxel' | 'doodle' | 'job';
+  mode: AiStyle | 'job';
   engine: 'offline' | 'gemini' | 'openai' | 'meshy' | 'tripo';
   model?: string;
   note?: string;
+  sculpt?: SculptBlueprint;
+  stlUrl?: string;
+  stats?: MeshStats;
   blueprint?: Blueprint3D;
   voxel?: VoxelModel;
   doodle?: DoodleModel;
@@ -312,6 +345,7 @@ export type AiGenPhase =
   | 'thinking'
   | 'streaming'
   | 'parsing'
+  | 'meshing'
   | 'fallback'
   | 'done'
   | 'error'
@@ -326,7 +360,7 @@ export interface AiTraceEvent {
 export interface AiGenJobStatus {
   jobId: string;
   prompt: string;
-  style: 'blueprint' | 'voxel' | 'doodle';
+  style: AiStyle;
   status: 'running' | 'succeeded' | 'failed' | 'cancelled';
   phase: AiGenPhase;
   engine?: AiGenerateResponse['engine'];

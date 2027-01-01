@@ -11,6 +11,7 @@ import { createSliceSettings } from '@shared/presets';
 import type {
   AiGenerateResponse,
   AiGenJobStatus,
+  AiStyle,
   AppSettingsPublic,
   Blueprint3D,
   LibraryItem,
@@ -268,8 +269,20 @@ export function App() {
     writeStoredUiMode(next);
   }, []);
 
-  const handleAiResult = async (res: AiGenerateResponse) => {
-    if (res.mode === 'blueprint' && res.blueprint) {
+  const handleAiResult = async (res: AiGenerateResponse, jobId: string) => {
+    if (res.mode === 'sculpt' && res.sculpt && res.stlUrl) {
+      const buf = await api.getSculptStl(res.stlUrl);
+      if (activeAiJobIdRef.current !== jobId) return;
+      const geo = parseModelFileToGeometry(buf, 'sculpt.stl');
+      setModelTitle(res.sculpt.title);
+      setModelDesc(res.sculpt.description);
+      setModelCategory('figurine');
+      setModelSource('ai');
+      setCurrentBlueprint(null);
+      setFilamentColor(res.sculpt.suggestedColor);
+      setSliceSettings(s => ({ ...s, scale: 1, rotationZ: 0 }));
+      replaceGeometry(geo, 1);
+    } else if (res.mode === 'blueprint' && res.blueprint) {
       await applyBlueprint(res.blueprint, 'ai');
     } else if (res.mode === 'voxel' && res.voxel) {
       setActiveTab('create');
@@ -345,7 +358,7 @@ export function App() {
 
   const startAiJob = useCallback(async (
     prompt: string,
-    style: 'blueprint' | 'voxel' | 'doodle',
+    style: AiStyle,
     useMesh3d = false,
   ) => {
     const clean = prompt.trim();
@@ -378,22 +391,20 @@ export function App() {
         try {
           const latest = await api.getAiGenJob(jobId);
           if (activeAiJobIdRef.current !== jobId) return;
-          setAiJob(latest);
-
           if (latest.status === 'running') {
+            setAiJob(latest);
             aiPollTimerRef.current = window.setTimeout(() => void poll(), 450);
             return;
           }
 
-          activeAiJobIdRef.current = null;
           clearAiTimers();
-
           if (latest.status === 'succeeded' && latest.result) {
-            await handleAiResult(latest.result);
+            await handleAiResult(latest.result, jobId);
+            if (activeAiJobIdRef.current !== jobId) return;
             if (latest.result.note) {
               pushToast(latest.result.note, 'info');
             } else if (latest.result.mode !== 'job') {
-              const title = latest.result.blueprint?.title || latest.result.voxel?.title || latest.result.doodle?.title || clean;
+              const title = latest.result.sculpt?.title || latest.result.blueprint?.title || latest.result.voxel?.title || latest.result.doodle?.title || clean;
               const modelSuffix =
                 (latest.result.engine === 'gemini' || latest.result.engine === 'openai') && latest.result.model
                   ? ` with ${latest.result.engine === 'gemini' ? 'Gemini' : 'OpenAI'} (${latest.result.model})`
@@ -405,11 +416,15 @@ export function App() {
           } else if (latest.status === 'cancelled') {
             pushToast('Creation cancelled.', 'info');
           }
+          activeAiJobIdRef.current = null;
+          setAiJob(latest);
         } catch (err) {
           if (activeAiJobIdRef.current !== jobId) return;
           activeAiJobIdRef.current = null;
           clearAiTimers();
-          pushToast(err instanceof Error ? err.message : 'Lost connection while polling AI job', 'error');
+          const error = err instanceof Error ? err.message : 'Lost connection while polling AI job';
+          setAiJob(prev => prev?.jobId === jobId ? { ...prev, status: 'failed', phase: 'error', error } : prev);
+          pushToast(error, 'error');
         }
       };
 
@@ -419,12 +434,6 @@ export function App() {
       pushToast(e instanceof Error ? e.message : 'Could not start AI creation', 'error');
     }
   }, [clearAiTimers, pushToast, handleAiResult]);
-
-  const handleRemix = (suffix: string) => {
-    const nextPrompt = `${currentPrompt} ${suffix}`.trim();
-    setCurrentPrompt(nextPrompt);
-    void startAiJob(nextPrompt, 'blueprint', false);
-  };
 
   const handleSlice = async (opts?: { silentErrors?: boolean; onError?: (msg: string) => void; switchToLayers?: boolean }): Promise<SliceResult | null> => {
     if (!geometry) {
@@ -596,6 +605,7 @@ export function App() {
         const geo = parseModelFileToGeometry(buf, `${item.title}.stl`);
         setModelTitle(item.title);
         setModelDesc(item.description);
+        setModelCategory(item.category);
         setFilamentColor(item.color);
         setModelSource(item.source);
         setCurrentBlueprint(null);
@@ -837,7 +847,6 @@ export function App() {
                   aiJob={aiJob}
                   onStartJob={startAiJob}
                   onCancelJob={cancelAiJob}
-                  onRemix={handleRemix}
                   onToast={pushToast}
                 />
               )}

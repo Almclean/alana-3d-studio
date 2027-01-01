@@ -10,7 +10,7 @@ Replace the frustrating stock app with a fast, sunlit home studio designed for a
 
 Kid Mode opens directly to the **AI Idea Maker** with large tap targets, minimal text, and portrait-friendly layouts for iPad and phone:
 
-- **One Big Idea Box & Make Button** — type *"cute cat wearing a crown"*, *"keychain that says 'ALANA'"*, *"fairy-tale castle"*, or *"magic unicorn"* (iPad keyboard dictation works right inside the standard text box), or tap one of the **4 illustrated idea chips** (*Cat with Crown*, *ALANA Keychain*, *Castle*, *Unicorn*). Works **zero-key out of the box** via the built-in Smart Composer, and automatically upgrades when you add optional Gemini, OpenAI, Meshy, or Tripo API keys in Grown-ups.
+- **One Big Idea Box & Make Button** — type *"cute cat wearing a crown"*, *"keychain that says 'ALANA'"*, *"fairy-tale castle"*, or *"magic unicorn"* (iPad keyboard dictation works right inside the standard text box), or tap one of the **4 illustrated idea chips** (*Cat with Crown*, *ALANA Keychain*, *Castle*, *Unicorn*). The built-in Smart Composer works offline. Add an optional Gemini or OpenAI key in Grown-ups for open-ended designs.
 - **Big 3D Preview & One Big Print Button** — inspect the model on the gold PEI build plate, pick a filament preview color, and tap **Print!** to slice and send using the live upload progress modal.
 - **5 Large Picture Creators Below** — each opens with simplified, kid-sized controls alongside the 3D preview and Print button:
   - **Doodle** — square finger / Apple Pencil drawing pad, picture stamps (*Heart, Star, Crown, Cat, Flower*), *Plaque / Keychain / Cutter* buttons, and Undo / Clear.
@@ -91,11 +91,30 @@ The Tina 2 Plus v3's ESP32 Wi-Fi module can occasionally stall or reset TCP conn
 - **Stall Detection & Automatic Retries** — streams the firmware-compatible multipart body in `16 KB` chunks (with explicit `Content-Length` and `Connection: close`, never chunked transfer encoding). If no bytes move or no response arrives for **25 s** (or total attempt time exceeds **5 min**), the upload aborts cleanly and retries up to **3 attempts total** with **3 s** and **6 s** backoff delays (`Retrying (2/3)` / `Retrying (3/3)`). Non-retryable HTTP errors (such as `409 Conflict`) fail immediately without retrying.
 - **Duplicate-Print Protection** — prevents overlapping uploads to the same printer (HTTP `409` lock), deduplicates lost-response upload requests by client request ID, and checks `GET /api/printer` and `GET /api/job` (matching the Tina 2 Plus microSD's FAT 8.3 short filenames like `MINI_C~1.GCO`) before retrying or resending `print=true` jobs after failures, cancellations, or lost responses. If the printer already started printing the file, the studio confirms success instead of uploading again; if all bytes were sent and the printer cannot be reached to verify state, automatic retry stops and warns you to check the printer screen first.
 
+## Clay Sculpt (SDF)
+
+Try **“cute horse with a keyring loop”**, **“cat wearing a crown”**, or **“unicorn”** in the AI Idea Maker. Kid Mode and Full Studio start with Clay Sculpt. It blends the body, limbs and small details into a single smooth model. A loop alone keeps the sculpted style. Asking for a name tag or *“keychain that says ‘ALANA’”* automatically uses **Classic Shapes** for sharp raised letters. Full Studio also lets you select Classic Shapes, Voxel Blocks or Doodle Art directly.
+
+![Local Clay Sculpt STL renders of the horse keyring, crowned cat and spiral-horned unicorn](docs/screenshots/clay-sculpt.png)
+
+**No key is required.** The studio server builds the mesh locally for free. With an optional Gemini Helium or OpenAI key, the language model designs a JSON blueprint from your prompt. If the response fails validation or is cut short, the studio uses a built-in design. Offline choices include the three figures above, a bunny, a puppy and a little bear for unfamiliar creatures.
+
+Use **Preview Layers** to check the feet, loop and overhangs. A raised chin or tail may need **Supports**. Export the STL or choose **Save to Library** to keep the figure. Generating a model leaves your library unchanged.
+
+### How the sculptor works
+
+- A [sculpt blueprint](shared/types.ts) lists signed distance field (SDF) primitives in millimetres. Y points up from the bed at zero, +X points right and +Z points forward. Use ellipsoids, spheres, capsules, tapered rounded cones, toruses, rounded boxes, cones and cylinders. Set `mirrorX` on a part to reflect its shape and orientation.
+- The compiler combines parts in order with `smoothUnion` (default), `union`, `smoothSubtract`, `subtract` or `intersect`. The blend radius `k` defaults to 2.5 mm and accepts 0–18 mm. `flatBase` defaults to true and cuts a level contact patch. The [example designs](server/src/ai/sculpt/templates.ts) also supply the three examples in the [Gemini prompt](server/src/ai/sculpt/prompt.ts).
+- A cancellable Node worker skips empty and interior blocks, then runs Marching Cubes near the surface. Typical fine spacing is 0.45–0.6 mm. Larger or more complex shapes use a coarser grid to limit triangle count. The worker keeps the largest connected surface, checks manifold edges and vertices, applies three Taubin smoothing passes and fits the STL to the centered 96 × 106 × 96 mm printer envelope. Output stays below 500,000 triangles.
+- Primitive radii start at 0.7 mm and torus tubes at 1.8 mm. Deep cuts and scaling can still leave thin walls, so review small details in the layer preview.
+
+For API clients, send `{"style":"sculpt","prompt":"cute horse with a keyring loop"}` to `POST /api/ai/generate`, or use `POST /api/ai/generate-job` and poll `GET /api/ai/gen/:jobId`. A sculpt result includes `sculpt`, `stats` and a temporary `stlUrl`. The server keeps these binary STLs in memory for up to 15 minutes and evicts the oldest first at 64 MiB. Once loaded, the viewport holds its own copy for slicing, saving and export.
+
 ## Optional AI Upgrades (In Grown-ups → AI & Keys)
 
 All keys are stored locally in `data/settings.json` (git-ignored — never committed or exposed in full to the browser):
 - **Gemini (`GEMINI_API_KEY`)** or **OpenAI (`OPENAI_API_KEY`)** — upgrades the AI Idea Maker, Voxel AI, and Doodle AI to open-ended LLM 3D scene composition.
-- **Meshy (`MESHY_API_KEY`)** or **Tripo (`TRIPO_API_KEY`)** — unlocks sculpted Text-to-3D organic meshes.
+- **Meshy (`MESHY_API_KEY`)** or **Tripo (`TRIPO_API_KEY`)** — enables the separate cloud mesh button in Full Studio. Clay Sculpt works independently of these providers.
 
 ## Built-in slicer on the Tina 2 Plus v3
 

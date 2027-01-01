@@ -1,19 +1,20 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Sparkles, Wand2, Crown, Heart, KeyRound, Square, ChevronDown } from 'lucide-react';
-import type { AiGenJobStatus, AppSettingsPublic } from '@shared/types';
+import { routeAiStyle, wantsLettering } from '@shared/aiStyle';
+import type { AiGenJobStatus, AiStyle, AppSettingsPublic } from '@shared/types';
 
 interface AiMakerPanelProps {
   settings: AppSettingsPublic | null;
   aiJob: AiGenJobStatus | null;
-  onStartJob: (prompt: string, style: 'blueprint' | 'voxel' | 'doodle', useMesh3d?: boolean) => Promise<void>;
+  onStartJob: (prompt: string, style: AiStyle, useMesh3d?: boolean) => Promise<void>;
   onCancelJob: () => void;
-  onRemix: (suffix: string) => void;
   onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
   currentPrompt: string;
 }
 
 const PROMPT_CHIPS = [
   'Cute cat wearing a crown',
+  'Cute horse with a keyring loop',
   'Keychain that says "ALANA"',
   'Twisted spiral pencil cup',
   'Fairy-tale castle',
@@ -42,6 +43,7 @@ function getPhaseLabel(job: AiGenJobStatus): string {
   switch (job.phase) {
     case 'thinking': return `Thinking with ${modelName}…`;
     case 'streaming': return `Sculpting 3D blueprint with ${modelName}…`;
+    case 'meshing': return 'Blending clay and checking the surface…';
     case 'parsing': return 'Checking geometry & printability…';
     case 'fallback': return 'Switching to Smart Composer…';
     case 'done': return 'Finished';
@@ -57,12 +59,11 @@ export function AiMakerPanel({
   aiJob,
   onStartJob,
   onCancelJob,
-  onRemix,
   onToast,
   currentPrompt,
 }: AiMakerPanelProps) {
   const [prompt, setPrompt] = useState(currentPrompt || 'Cute cat wearing a crown');
-  const [style, setStyle] = useState<'blueprint' | 'voxel' | 'doodle'>('blueprint');
+  const [style, setStyle] = useState<AiStyle>('sculpt');
   const [traceOpen, setTraceOpen] = useState(false);
 
   useEffect(() => {
@@ -88,8 +89,10 @@ export function AiMakerPanel({
       onToast('Type an idea first — like "cute cat wearing a crown"!', 'error');
       return;
     }
-    await onStartJob(clean, targetStyle, useMesh3d);
+    await onStartJob(clean, routeAiStyle(clean, targetStyle), useMesh3d);
   };
+
+  const onRemix = (suffix: string) => void runGenerate(`${prompt} ${suffix}`);
 
   const onSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -141,7 +144,8 @@ export function AiMakerPanel({
           <legend className="field-legend">Creation Style</legend>
           <div className="btn-row">
             {([
-              ['blueprint', '3D Model'],
+              ['sculpt', 'Clay Sculpt'],
+              ['blueprint', 'Classic Shapes'],
               ['voxel', 'Voxel Blocks'],
               ['doodle', 'Doodle Art'],
             ] as const).map(([val, label]) => (
@@ -157,6 +161,13 @@ export function AiMakerPanel({
               </label>
             ))}
           </div>
+          {style === 'sculpt' && (
+            <span className="field-hint">
+              {routeAiStyle(prompt, style) === 'blueprint'
+                ? 'This idea will use Classic Shapes for crisp lettering.'
+                : 'Blend soft curves and fine details locally. Name tags switch to Classic Shapes automatically.'}
+            </span>
+          )}
         </fieldset>
 
         <button type="submit" className="btn btn-primary" disabled={busy}>
@@ -164,7 +175,7 @@ export function AiMakerPanel({
           {busy ? 'Thinking & Building…' : 'Create 3D Model'}
         </button>
 
-        {hasMesh3d && style === 'blueprint' && (
+        {hasMesh3d && !wantsLettering(prompt) && (style === 'blueprint' || style === 'sculpt') && (
           <button
             type="button"
             className="btn btn-teal"
@@ -198,7 +209,7 @@ export function AiMakerPanel({
           </div>
 
           <div className="thinking-snippet">
-            {thoughtSnippet || 'Waiting for first response from API…'}
+            {aiJob.phase === 'meshing' ? 'Building your printable model on the studio server…' : thoughtSnippet || 'Waiting for first response from API…'}
           </div>
 
           <div className="thinking-metrics">

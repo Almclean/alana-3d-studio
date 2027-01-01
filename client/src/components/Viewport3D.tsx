@@ -601,7 +601,8 @@ export function Viewport3D({
         {aiJob?.status === 'running' && (() => {
           const modelName = aiJob.model || aiJob.engine || 'AI';
           const sec = (Math.max(0, aiJob.elapsedMs) / 1000).toFixed(1);
-          const headline = aiJob.phase === 'streaming'
+          const meshing = aiJob.phase === 'meshing';
+          const headline = meshing ? `Blending your clay model… ${sec}s` : aiJob.phase === 'streaming'
             ? `Sculpting blueprint with ${modelName}… ${sec}s`
             : aiJob.phase === 'parsing'
               ? `Checking geometry… ${sec}s`
@@ -614,7 +615,7 @@ export function Viewport3D({
             .split(/\n+/)
             .map((s) => s.trim())
             .filter(Boolean);
-          const sub = thoughtLines[thoughtLines.length - 1]
+          const sub = meshing ? 'Smoothing the surface and checking the base…' : thoughtLines[thoughtLines.length - 1]
             || (aiJob.outputChars > 0
               ? `Streaming 3D model (${aiJob.outputChars} chars)…`
               : 'Waiting for first response from API…');

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { AiGenerateResponse, AiGenJobStatus, AiGenPhase } from '../../../shared/types.js';
+import type { AiGenerateResponse, AiGenJobStatus, AiGenPhase, AiStyle } from '../../../shared/types.js';
 import { generateWithAi } from './llmGenerator.js';
 import { hasMesh3dProvider, startMesh3dJob } from './mesh3dApi.js';
 
@@ -68,12 +68,12 @@ function isAbortError(err: unknown): boolean {
 }
 
 function describeResultTitle(result: AiGenerateResponse): string {
-  return result.blueprint?.title || result.voxel?.title || result.doodle?.title || '3D Model';
+  return result.sculpt?.title || result.blueprint?.title || result.voxel?.title || result.doodle?.title || '3D Model';
 }
 
 export function startAiGenerationJob(
   prompt: string,
-  style: 'blueprint' | 'voxel' | 'doodle',
+  style: AiStyle,
   useMesh3d = false,
 ): AiGenJobStatus {
   pruneJobs();

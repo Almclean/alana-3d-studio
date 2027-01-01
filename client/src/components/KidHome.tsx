@@ -1,8 +1,10 @@
 import { useState, type FormEvent } from 'react';
 import { ArrowLeft, Printer, Sparkles, Square, Wand2 } from 'lucide-react';
+import { routeAiStyle } from '@shared/aiStyle';
 import type * as THREE from 'three';
 import type {
   AiGenJobStatus,
+  AiStyle,
   Blueprint3D,
   LayerPreviewData,
   LibraryItem,
@@ -26,7 +28,7 @@ interface KidHomeProps {
   kidView: KidView;
   onKidViewChange: (view: KidView) => void;
   aiJob: AiGenJobStatus | null;
-  onStartAiJob: (prompt: string, style: 'blueprint' | 'voxel' | 'doodle', useMesh3d?: boolean) => Promise<void>;
+  onStartAiJob: (prompt: string, style: AiStyle, useMesh3d?: boolean) => Promise<void>;
   onCancelAiJob: () => void;
   onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 
@@ -126,7 +128,7 @@ export function KidHome({
       onToast('Type what you want to make first!', 'error');
       return;
     }
-    await onStartAiJob(clean, 'blueprint', false);
+    await onStartAiJob(clean, routeAiStyle(clean), false);
   };
 
   const handleSubmit = (e: FormEvent) => {

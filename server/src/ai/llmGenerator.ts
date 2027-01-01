@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import type {
   AiGenerateResponse,
   AiGenPhase,
+  AiStyle,
+  SculptBlueprint,
   Blueprint3D,
   DoodleModel,
   GeminiModelsResponse,
@@ -9,6 +11,11 @@ import type {
   GeminiThinkingLevel,
   VoxelModel,
 } from '../../../shared/types.js';
+import { routeAiStyle, wantsLettering } from '../../../shared/aiStyle.js';
+import { sanitizeSculpt } from './sculpt/schema.js';
+import { generateSculptMesh } from './sculpt/service.js';
+import { composeOfflineSculpt } from './sculpt/templates.js';
+import { SCULPT_SYSTEM_PROMPT } from './sculpt/prompt.js';
 import { loadSettings } from '../config/settingsStore.js';
 import { sanitizeBlueprint, sanitizeDoodleModel, sanitizeVoxelModel } from './blueprintSchema.js';
 import { composeOfflineBlueprint, composeOfflineDoodle, composeOfflineVoxel } from './offlineComposer.js';
@@ -84,6 +91,7 @@ interface GeminiResponsePart {
 
 interface GeminiGenerateJson {
   candidates?: Array<{
+    finishReason?: string;
     content?: {
       parts?: GeminiResponsePart[];
     };
@@ -141,6 +149,7 @@ function buildGeminiBody(
   configMode: GeminiConfigMode,
   thinkingLevel?: 'LOW' | 'MEDIUM' | 'HIGH',
   includeThoughts?: boolean,
+  maxOutputTokens?: number,
 ): Record<string, unknown> {
   const body: Record<string, unknown> = {
     systemInstruction: { parts: [{ text: systemPrompt }] },
@@ -159,6 +168,9 @@ function buildGeminiBody(
     body.generationConfig = genConfig;
   } else if (configMode === 'jsonOnly') {
     body.generationConfig = { responseMimeType: 'application/json' };
+  }
+  if (maxOutputTokens && configMode !== 'bare') {
+    (body.generationConfig as Record<string, unknown>).maxOutputTokens = maxOutputTokens;
   }
   return body;
 }
@@ -186,7 +198,7 @@ Return ONLY valid JSON matching this schema (no markdown fences):
     }
   ]
 }
-Make sure every part overlaps its neighbors solidly so the whole model prints as one connected sturdy piece inside ~65x65x75mm.`;
+For name tags or lettering include a text3d part with the exact requested text on a solid plaque. Make sure every part overlaps its neighbors solidly so the whole model prints as one connected sturdy piece inside ~65x65x75mm.`;
 
 const VOXEL_SYSTEM_PROMPT = `Design a cute 3D-printable voxel sculpture (like Minecraft blocks) for a kid's 3D printer.
 Return ONLY valid JSON: { "title": string, "description": string, "voxelSize": 5, "suggestedColor": "#hex", "voxels": [[x,y,z], ...] }
@@ -217,6 +229,7 @@ interface SingleGeminiParams {
   includeThoughts: boolean;
   totalTimeoutMs: number;
   idleTimeoutMs: number;
+  maxOutputTokens?: number;
   callbacks?: AiGenerationCallbacks;
 }
 
@@ -275,7 +288,7 @@ async function callGeminiSingleModel(params: SingleGeminiParams): Promise<Single
 
   const send = async (configMode: GeminiConfigMode) => {
     resetIdleTimer();
-    const body = buildGeminiBody(modelId, systemPrompt, userPrompt, configMode, thinkingLevel, includeThoughts);
+    const body = buildGeminiBody(modelId, systemPrompt, userPrompt, configMode, thinkingLevel, includeThoughts, params.maxOutputTokens);
     return fetch(url, {
       method: 'POST',
       headers: {
@@ -314,15 +327,15 @@ async function callGeminiSingleModel(params: SingleGeminiParams): Promise<Single
     }
 
     let answerText = '';
-    let fallbackAllText = '';
+    let truncated = false;
     let sawThought = false;
     let sawOutput = false;
 
     const processChunk = (chunk: GeminiGenerateJson) => {
+      if (chunk.candidates?.[0]?.finishReason === 'MAX_TOKENS') truncated = true;
       const parts = chunk.candidates?.[0]?.content?.parts ?? [];
       for (const p of parts) {
         if (typeof p.text !== 'string' || !p.text) continue;
-        fallbackAllText += p.text;
         if (p.thought === true) {
           if (!sawThought) {
             sawThought = true;
@@ -406,8 +419,8 @@ async function callGeminiSingleModel(params: SingleGeminiParams): Promise<Single
       }
     }
 
-    const finalText = (answerText || fallbackAllText).trim();
-    return { ok: true, text: finalText, model: modelId };
+    if (truncated) throw new Error('Gemini reached its output limit.');
+    return { ok: true, text: answerText.trim(), model: modelId };
   } catch (err) {
     if (abortReason === 'user' || callbacks?.signal?.aborted) {
       throw makeAbortError();
@@ -508,6 +521,7 @@ export interface CallGeminiOptions {
   includeThoughts?: boolean;
   totalTimeoutMs?: number;
   idleTimeoutMs?: number;
+  maxOutputTokens?: number;
   callbacks?: AiGenerationCallbacks;
 }
 
@@ -568,6 +582,7 @@ async function callGemini(
           includeThoughts,
           totalTimeoutMs,
           idleTimeoutMs,
+          maxOutputTokens: options?.maxOutputTokens,
           callbacks,
         });
       } catch (err) {
@@ -693,11 +708,23 @@ async function callOpenAI(
 
 export async function generateWithAi(
   prompt: string,
-  style: 'blueprint' | 'voxel' | 'doodle',
+  requestedStyle: AiStyle,
   callbacks?: AiGenerationCallbacks,
 ): Promise<AiGenerateResponse> {
   const settings = loadSettings();
-  const sysPrompt = style === 'voxel' ? VOXEL_SYSTEM_PROMPT : style === 'doodle' ? DOODLE_SYSTEM_PROMPT : BLUEPRINT_SYSTEM_PROMPT;
+  const style = routeAiStyle(prompt, requestedStyle);
+  const sysPrompt = {
+    sculpt: SCULPT_SYSTEM_PROMPT,
+    blueprint: BLUEPRINT_SYSTEM_PROMPT,
+    voxel: VOXEL_SYSTEM_PROMPT,
+    doodle: DOODLE_SYSTEM_PROMPT,
+  }[style];
+
+  const meshSculpt = async (sculpt: SculptBlueprint, engine: AiGenerateResponse['engine'], model?: string): Promise<AiGenerateResponse> => {
+    callbacks?.onTrace?.('meshing', `Blending ${sculpt.parts.length} clay shapes and checking the surface…`, { engine, model });
+    const mesh = await generateSculptMesh(sculpt, callbacks?.signal);
+    return { mode: 'sculpt', engine, model, sculpt, ...mesh };
+  };
 
   const tryProvider = async (engine: 'gemini' | 'openai', key: string): Promise<AiGenerateResponse | null> => {
     const { text: rawText, model } = engine === 'gemini'
@@ -706,14 +733,18 @@ export async function generateWithAi(
         stream: true,
         thinkingLevel: settings.geminiThinkingLevel,
         includeThoughts: true,
-        totalTimeoutMs: 300_000,
-        idleTimeoutMs: 90_000,
+        maxOutputTokens: style === 'sculpt' ? 16_384 : undefined,
+        totalTimeoutMs: style === 'sculpt' ? 90_000 : 300_000,
+        idleTimeoutMs: style === 'sculpt' ? 22_000 : 90_000,
         callbacks,
       })
       : await callOpenAI(key, sysPrompt, prompt, callbacks);
     callbacks?.onTrace?.('parsing', 'Validating 3D blueprint JSON…', { engine, model });
     const parsed = extractJson(rawText);
-    if (style === 'voxel') {
+    if (style === 'sculpt') {
+      const sculpt = sanitizeSculpt(parsed);
+      if (sculpt) return meshSculpt(sculpt, engine, model);
+    } else if (style === 'voxel') {
       const vox = sanitizeVoxelModel(parsed);
       if (vox) return { mode: 'voxel', engine, model, voxel: vox };
     } else if (style === 'doodle') {
@@ -721,38 +752,35 @@ export async function generateWithAi(
       if (doo) return { mode: 'doodle', engine, model, doodle: doo };
     } else {
       const bp = sanitizeBlueprint(parsed);
-      if (bp) return { mode: 'blueprint', engine, model, blueprint: bp };
+      if (bp && (!wantsLettering(prompt) || bp.parts.some(p => p.type === 'text3d' && p.text?.trim()))) {
+        return { mode: 'blueprint', engine, model, blueprint: bp };
+      }
     }
     return null;
   };
 
   let fallbackNote: string | undefined;
-  if (settings.geminiApiKey) {
+  const provider = settings.geminiApiKey ? 'gemini' : settings.openaiApiKey ? 'openai' : null;
+  if (provider) {
+    const label = provider === 'gemini' ? 'Gemini' : 'OpenAI';
     try {
-      const r = await tryProvider('gemini', settings.geminiApiKey);
-      if (r) return r;
-      fallbackNote = 'Gemini returned an empty or invalid blueprint — used built-in Smart Composer.';
-      callbacks?.onTrace?.('fallback', fallbackNote, { engine: 'offline' });
+      const result = await tryProvider(provider, provider === 'gemini' ? settings.geminiApiKey : settings.openaiApiKey);
+      if (result) return result;
+      fallbackNote = `${label} returned an invalid blueprint. Used the built-in Smart Composer.`;
     } catch (e) {
       if (callbacks?.signal?.aborted || isAbortError(e)) throw makeAbortError();
-      fallbackNote = `Gemini was unavailable (${e instanceof Error ? e.message : 'error'}) — used built-in Smart Composer.`;
-      callbacks?.onTrace?.('fallback', fallbackNote, { engine: 'offline' });
+      // Avoid exposing raw provider errors or JSON fragments in job traces.
+      fallbackNote = `Could not build ${label}'s design. Used the built-in Smart Composer.`;
     }
-  } else if (settings.openaiApiKey) {
-    try {
-      const r = await tryProvider('openai', settings.openaiApiKey);
-      if (r) return r;
-      fallbackNote = 'OpenAI returned an empty or invalid blueprint — used built-in Smart Composer.';
-      callbacks?.onTrace?.('fallback', fallbackNote, { engine: 'offline' });
-    } catch (e) {
-      if (callbacks?.signal?.aborted || isAbortError(e)) throw makeAbortError();
-      fallbackNote = `OpenAI was unavailable (${e instanceof Error ? e.message : 'error'}) — used built-in Smart Composer.`;
-      callbacks?.onTrace?.('fallback', fallbackNote, { engine: 'offline' });
-    }
+    callbacks?.onTrace?.('fallback', fallbackNote, { engine: 'offline' });
   } else {
     callbacks?.onTrace?.('fallback', 'Using built-in Smart Composer (no cloud AI key configured).', { engine: 'offline' });
   }
 
+  if (style === 'sculpt') {
+    const result = await meshSculpt(composeOfflineSculpt(prompt), 'offline');
+    return { ...result, note: fallbackNote };
+  }
   if (style === 'voxel') {
     const voxel: VoxelModel = composeOfflineVoxel(prompt);
     return { mode: 'voxel', engine: 'offline', voxel, note: fallbackNote };
