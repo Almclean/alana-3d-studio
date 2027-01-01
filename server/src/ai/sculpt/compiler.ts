@@ -1,5 +1,5 @@
-import { TINA2_PLUS_SPECS as bed, type SculptBlueprint } from '../../../../shared/types.js';
-import { type ParsedMesh, validateMesh } from '../../slicer/stlParser.js';
+import { TINA2_PLUS_SPECS as bed, type SculptBlueprint, type SculptChecks } from '../../../../shared/types.js';
+import { computeMeshStats, type ParsedMesh, validateMesh } from '../../slicer/stlParser.js';
 import { prepareField } from './field.js';
 import { marchingCubes, type IndexedSurface } from './marchingCubes.js';
 
@@ -160,11 +160,11 @@ function toPrinter({ vertices: v, faces, largest }: Body): ParsedMesh {
 }
 
 /** Compile a sanitized, Y-up sculpt into one centered, Z-up printer mesh. */
-export function compileSculpt(sculpt: SculptBlueprint): ParsedMesh {
-  const field = prepareField(sculpt.parts);
+export function compileSculpt(sculpt: SculptBlueprint, fine = false): ParsedMesh {
+  const field = prepareField(sculpt.parts, sculpt.layers);
   const span = Math.max(...field.max.map((m, i) => m - field.min[i]));
   if (!Number.isFinite(span)) throw new Error('No additive clay shapes.');
-  let step = Math.max(0.45, span / 156, (span + 2 * field.padding) / 186);
+  let step = Math.max(fine ? 0.30 : 0.45, span / 156, (span + 2 * field.padding) / 186);
   let floor = sculpt.flatBase ? 0 : -Infinity;
   for (let attempt = 0; attempt < 6; attempt++) {
     const surface = marchingCubes(field, step, floor);
@@ -180,12 +180,78 @@ export function compileSculpt(sculpt: SculptBlueprint): ParsedMesh {
       continue;
     }
     const count = body.faces.length / 3;
-    if (count > 125_000 && attempt < 4) {
-      step *= Math.sqrt(count / 115_000);
+    if (count > (fine ? 440_000 : 125_000) && attempt < 4) {
+      step *= Math.sqrt(count / (fine ? 400_000 : 115_000));
       continue;
     }
     smooth(body, floor);
     return toPrinter(body);
   }
   throw new Error('The sculpt is too complex to mesh.');
+}
+
+// Screen the finished, scaled STL for thin walls. At each face, look for
+// an oppositely oriented patch just inside the surface. Area weighting
+// avoids treating a single triangle on a rounded tip as a whole thin wall.
+// This is a sampling test, not a proof of minimum local thickness.
+function contactAndThickness({ positions: p, triangleCount }: ParsedMesh) {
+  const cell = 0.85;
+  const row = Math.ceil(bed.bedX / cell) + 6, slab = row * (Math.ceil(bed.bedY / cell) + 6);
+  const bins = new Int32Array(slab * (Math.ceil(bed.bedZ / cell) + 6)).fill(-1);
+  const next = new Int32Array(triangleCount);
+  const faces = new Float32Array(triangleCount * 7);
+  const bin = (x: number, y: number, z: number) => Math.floor(x / cell) + 3 +
+    (Math.floor(y / cell) + 3) * row + (Math.floor(z / cell) + 3) * slab;
+  let base = 0, thin = 0;
+  for (let i = 0; i < triangleCount; i++) {
+    const t = i * 9, j = i * 7;
+    const x = p[t], y = p[t + 1], z = p[t + 2];
+    const a = p[t + 3] - x, b = p[t + 4] - y, c = p[t + 5] - z;
+    const u = p[t + 6] - x, v = p[t + 7] - y, w = p[t + 8] - z;
+    const nx = b * w - c * v, ny = c * u - a * w, nz = a * v - b * u;
+    const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
+    if (!z && !c && !w) base -= nz / 2;
+    faces[j] = x + (a + u) / 3; faces[j + 1] = y + (b + v) / 3; faces[j + 2] = z + (c + w) / 3;
+    faces[j + 3] = nx / len; faces[j + 4] = ny / len; faces[j + 5] = nz / len;
+    faces[j + 6] = len / 2;
+    const key = bin(faces[j], faces[j + 1], faces[j + 2]);
+    next[i] = bins[key];
+    bins[key] = i;
+  }
+  const offsets = [];
+  for (let x = -1; x <= 1; x++) for (let y = -1; y <= 1; y++) for (let z = -1; z <= 1; z++) offsets.push(x + y * row + z * slab);
+  patches: for (let j = 0; j < faces.length; j += 7) {
+    const x = faces[j], y = faces[j + 1], z = faces[j + 2];
+    const nx = faces[j + 3], ny = faces[j + 4], nz = faces[j + 5];
+    const key = bin(x - 0.65 * nx, y - 0.65 * ny, z - 0.65 * nz);
+    for (const offset of offsets) {
+      for (let i = bins[key + offset]; i >= 0; i = next[i]) {
+        const k = i * 7;
+        if (nx * faces[k + 3] + ny * faces[k + 4] + nz * faces[k + 5] > -0.9) continue;
+        const a = x - faces[k], b = y - faces[k + 1], c = z - faces[k + 2];
+        const depth = a * nx + b * ny + c * nz;
+        if (depth > 0 && depth < 1.16 && a * a + b * b + c * c - depth * depth < 0.25) {
+          thin += faces[j + 6];
+          continue patches;
+        }
+      }
+    }
+  }
+  return { base, thin: thin / 2 };
+}
+
+export function compileChecked(sculpt: SculptBlueprint) {
+  // largestComponent verifies oriented, closed vertex links and retains
+  // exactly one shell. A topology failure throws before we reach this point.
+  const mesh = compileSculpt(sculpt, true);
+  const stats = computeMeshStats(mesh);
+  const { base, thin } = contactAndThickness(mesh);
+  const checks: SculptChecks = {
+    watertight: true, singleBody: true, flatBase: base >= 1, baseAreaMm2: +base.toFixed(2),
+    minFeature: thin < 3, thinAreaMm2: +thin.toFixed(2),
+    fitsBed: stats.fitsBed, triangleCount: mesh.triangleCount,
+    dimensionsMm: stats.dimensionsMm, overhangPercent: stats.overhangPercent,
+    valid: base >= 1 && thin < 3 && stats.fitsBed && mesh.triangleCount < 500_000 && stats.volumeCm3 > 0,
+  };
+  return { mesh, stats, checks };
 }

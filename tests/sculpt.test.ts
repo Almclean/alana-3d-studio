@@ -10,7 +10,7 @@ import { generateWithAi } from '../server/dist/server/src/ai/llmGenerator.js';
 import { composeOfflineBlueprint } from '../server/dist/server/src/ai/offlineComposer.js';
 import { compileSculpt } from '../server/dist/server/src/ai/sculpt/compiler.js';
 import { prepareField, smin, smax } from '../server/dist/server/src/ai/sculpt/field.js';
-import { SCULPT_SYSTEM_PROMPT } from '../server/dist/server/src/ai/sculpt/prompt.js';
+import { SCULPT_SYSTEM_PROMPT, SCULPT_JSON_PROMPT } from '../server/dist/server/src/ai/sculpt/prompt.js';
 import { sanitizeSculpt } from '../server/dist/server/src/ai/sculpt/schema.js';
 import { composeOfflineSculpt } from '../server/dist/server/src/ai/sculpt/templates.js';
 import { createApp } from '../server/dist/server/src/index.js';
@@ -227,7 +227,7 @@ test('floating tangencies are reseated, and oversized designs are centered, boun
 });
 
 test('three full prompt examples are printable and the horse ring stays open', () => {
-  const examples = SCULPT_SYSTEM_PROMPT.split('\n').filter(line => line.startsWith('{"title"')).map(line => JSON.parse(line));
+  const examples = SCULPT_JSON_PROMPT.split('\n').filter(line => line.startsWith('{"title"')).map(line => JSON.parse(line));
   assert.equal(examples.length, 3);
   for (const [i, raw] of examples.entries()) {
     const sculpt = sanitizeSculpt(raw)!;

@@ -1,5 +1,5 @@
 import { Euler, Matrix4 } from 'three';
-import type { SculptPart, Vec3 } from '../../../../shared/types.js';
+import type { SculptLayer, SculptPart, Vec3 } from '../../../../shared/types.js';
 
 type Distance = (x: number, y: number, z: number) => number;
 interface Shape {
@@ -72,6 +72,32 @@ function frustum(bottom: number, top: number, height: number): Distance {
 }
 
 function primitive(p: SculptPart): Shape {
+  if (p.type === 'sweep') {
+    const segments: Shape[] = [];
+    const min: Vec3 = [Infinity, Infinity, Infinity], max: Vec3 = [-Infinity, -Infinity, -Infinity];
+    for (let i = 1; i < p.points.length; i++) {
+      const seg = roundedCone(p.points[i - 1], p.points[i], p.radii[i - 1], p.radii[i]);
+      segments.push(seg);
+      for (let j = 0; j < 3; j++) {
+        min[j] = Math.min(min[j], seg.min[j]);
+        max[j] = Math.max(max[j], seg.max[j]);
+      }
+    }
+    return {
+      min, max,
+      distance(x, y, z) {
+        let d = Infinity;
+        for (let i = 0; i < segments.length; i++) {
+          const { min, max, distance } = segments[i];
+          // Signed distance to each enclosing box is a lower bound.
+          if (x <= min[0] - d || x >= max[0] + d || y <= min[1] - d || y >= max[1] + d ||
+            z <= min[2] - d || z >= max[2] + d) continue;
+          d = Math.min(d, distance(x, y, z));
+        }
+        return d;
+      },
+    };
+  }
   if (p.type === 'roundedCone') return roundedCone(p.a, p.b, p.r1, p.r2);
   if (p.type === 'capsule') return roundedCone(p.a, p.b, p.radius, p.radius);
 
@@ -109,6 +135,21 @@ function primitive(p: SculptPart): Shape {
       half = p.size.map(n => n / 2) as Vec3;
       const r = p.radius;
       local = (x, y, z) => boxDistance(Math.abs(x) - half[0] + r, Math.abs(y) - half[1] + r, Math.abs(z) - half[2] + r) - r;
+      break;
+    }
+    case 'prism': {
+      const { radius: r, sides, height } = p;
+      const angle = Math.PI / sides, span = r * Math.sin(angle), apothem = r * Math.cos(angle);
+      half = [r, height / 2, r];
+      local = (x, y, z) => {
+        // Fold the polygon onto one edge normal, then extrude along Y.
+        const theta = Math.atan2(z, x);
+        const a = theta - Math.round(theta / (2 * angle)) * 2 * angle;
+        const len = Math.sqrt(x * x + z * z);
+        const u = len * Math.cos(a) - apothem, v = Math.max(0, len * Math.abs(Math.sin(a)) - span);
+        const radial = v > 0 ? Math.sqrt(u * u + v * v) : u;
+        return boxDistance(radial, Math.abs(y) - height / 2, -Infinity);
+      };
       break;
     }
     case 'cone':
@@ -160,7 +201,81 @@ function evaluate(brushes: Brush[], x: number, y: number, z: number, radius = 0,
   return d;
 }
 
-export function prepareField(parts: SculptPart[]) {
+interface Modifier extends SculptLayer {
+  bound: number;
+  warp: boolean;
+}
+
+function modifier(l: SculptLayer): Modifier {
+  const warp = l.type === 'twist' || l.type === 'bend';
+  // At relative radius t, the rotation moves a point by at most
+  // radius * angle * t²(1-t²)². That polynomial peaks at 4/27.
+  const angle = Math.min(24 / l.radius, Math.abs(l.amplitude) * Math.PI / 180);
+  return {     ...l, warp, amplitude: warp ? Math.sign(l.amplitude) * angle : l.amplitude,
+    bound: warp ? l.radius * angle * 4 / 27 : Math.abs(l.amplitude)   };
+}
+
+// Trilinear value noise on a fixed lattice. Both interpolation and the
+// normalized octave weights keep the displacement within its culling bound.
+function lattice(i: number): number {
+  i = Math.imul(i ^ (i >>> 16), 0x7feb352d);
+  i = Math.imul(i ^ (i >>> 15), 0x846ca68b);
+  return (i ^ (i >>> 16)) / 2147483648;
+}
+
+function noise(x: number, y: number, z: number): number {
+  const i = Math.floor(x), j = Math.floor(y), k = Math.floor(z);
+  x -= i; y -= j; z -= k;
+  x *= x * (3 - 2 * x);
+  y *= y * (3 - 2 * y);
+  z *= z * (3 - 2 * z);
+  const dy = 1031, dz = 1048583;
+  const origin = i + j * dy + k * dz;
+  function plane(a: number) {
+    return (1 - y) * ((1 - x) * lattice(a) + x * lattice(a + 1))
+      + y * ((1 - x) * lattice(a + dy) + x * lattice(a + dy + 1));
+  }
+  return (1 - z) * plane(origin) + z * plane(origin + dz);
+}
+
+function modified(brushes: Brush[], mods: Modifier[], x: number, y: number, z: number): number {
+  for (const l of mods) {
+    if (!l.warp) continue;
+    const [cx, cy, cz] = l.center;
+    const u = x - cx, v = y - cy, w = z - cz;
+    const fade = 1 - (u * u + v * v + w * w) / (l.radius * l.radius);
+    if (fade <= 0) continue;
+    const angle = -l.amplitude * v / l.radius * fade * fade;
+    const c = Math.cos(angle), s = Math.sin(angle);
+    const b = l.type === 'twist' ? w : v;
+    x = cx + u * c - b * s;
+    if (l.type === 'twist') z = cz + u * s + b * c;
+    else y = cy + u * s + b * c;
+  }
+  let d = evaluate(brushes, x, y, z);
+  for (const l of mods) {
+    if (l.warp || Math.abs(d) >= 3) continue;
+    const u = x - l.center[0], v = y - l.center[1], w = z - l.center[2];
+    const fade = 1 - (u * u + v * v + w * w) / (l.radius * l.radius);
+    if (fade <= 0) continue;
+    const k = 2 * Math.PI / l.period;
+    const t = k * (u * l.direction[0] + v * l.direction[1] + w * l.direction[2]);
+    let effect: number;
+    if (l.type === 'grooves') effect = (0.5 + 0.5 * Math.cos(t + 0.7 * Math.sin(v * 0.3))) ** 3;
+    else if (l.type === 'wave') effect = Math.sin(t);
+    else {
+      effect = 0;
+      for (let i = 1; i <= 4; i *= 2) {
+        const frequency = i / l.period;
+        effect += noise(u * frequency, v * frequency, w * frequency) / (1.75 * i);
+      }
+    }
+    d += l.amplitude * effect * fade * fade * Math.min(1, (3 - Math.abs(d)) / 2);
+  }
+  return d;
+}
+
+export function prepareField(parts: SculptPart[], layers: SculptLayer[] = []) {
   const min: Vec3 = [Infinity, Infinity, Infinity], max: Vec3 = [-Infinity, -Infinity, -Infinity];
   let padding = 0;
   const brushes = parts.map(p => {
@@ -168,7 +283,7 @@ export function prepareField(parts: SculptPart[]) {
     const op = p.op ?? 'smoothUnion';
     const union = op === 'union' || op === 'smoothUnion';
     const subtract = op === 'subtract' || op === 'smoothSubtract';
-    const k = op === 'smoothUnion' || op === 'smoothSubtract' ? p.k ?? 2.5 : 0;
+    const k = op === 'smoothUnion' || op === 'smoothSubtract' || op === 'smoothIntersect' ? p.k ?? 2.5 : 0;
     if (union) {
       for (let i = 0; i < 3; i++) {
         min[i] = Math.min(min[i], shape.min[i]);
@@ -188,14 +303,29 @@ export function prepareField(parts: SculptPart[]) {
     const distance = p.mirrorX ? (x: number, y: number, z: number) => Math.min(sample(x, y, z), sample(-x, y, z)) : sample;
     return { distance, union, subtract, k };
   });
+  const mods = layers.map(modifier);
+  for (const mod of mods) padding += mod.bound;
   return {
     min, max, padding,
-    distance: (x: number, y: number, z: number) => evaluate(brushes, x, y, z),
+    distance: (x: number, y: number, z: number) => modified(brushes, mods, x, y, z),
     block(x: number, y: number, z: number, radius: number, floor: number): Distance | null {
       const active: Brush[] = [];
-      const d = evaluate(brushes, x, y, z, radius, active);
-      if (Math.abs(Math.max(d, floor - y)) > radius) return null;
-      return (x, y, z) => Math.max(evaluate(active, x, y, z), floor - y);
+      // Expand the query ball by maximum movement, not a guessed gradient.
+      // Relief is evaluated after all warps, even if declared earlier.
+      let reach = radius;
+      const local: Modifier[] = [];
+      for (const warp of [true, false]) for (const l of mods) {
+        if (l.warp !== warp) continue;
+        const u = x - l.center[0], v = y - l.center[1], w = z - l.center[2];
+        if (u * u + v * v + w * w > (reach + l.radius) ** 2) continue;
+        local.push(l);
+        reach += l.bound;
+      }
+      const d = evaluate(brushes, x, y, z, reach, active);
+      if (Math.abs(Math.max(d, floor - y)) > reach) return null;
+      return local.length
+        ? (x, y, z) => Math.max(modified(active, local, x, y, z), floor - y)
+        : (x, y, z) => Math.max(evaluate(active, x, y, z), floor - y);
     },
   };
 }

@@ -48,7 +48,7 @@ Everything advanced is moved — nothing removed — behind the **Grown-ups** bu
 
 ## Quick Start at Home (2 Steps)
 
-Requires **Node.js 20+** (free from https://nodejs.org).
+Requires **Node.js 20+** (free from https://nodejs.org). For procedural Clay Sculpt on Linux ARM64 or x64, use Node.js 22.8+ (tested with 24), a C compiler, Node development headers and Linux headers. The server build compiles the [sandbox guard](server/sculpt-sandbox/lock.c) locally.
 
 ### Option A: One-Click Launcher
 - **Mac / Linux / Raspberry Pi:**
@@ -97,18 +97,69 @@ Try **“cute horse with a keyring loop”**, **“cat wearing a crown”**, or 
 
 ![Local Clay Sculpt STL renders of the horse keyring, crowned cat and spiral-horned unicorn](docs/screenshots/clay-sculpt.png)
 
-**No key is required.** The studio server builds the mesh locally for free. With an optional Gemini Helium or OpenAI key, the language model designs a JSON blueprint from your prompt. If the response fails validation or is cut short, the studio uses a built-in design. Offline choices include the three figures above, a bunny, a puppy and a little bear for unfamiliar creatures.
+**No key is required.** The [built-in designs](server/src/ai/sculpt/templates.ts) work offline and provide a fallback if cloud generation fails. OpenAI continues to return a clay blueprint. With a Gemini key, Clay Sculpt uses **Gemini Helium with high thinking** for JavaScript generation and vision reviews. Other creation styles keep the model and thinking settings selected in the studio.
 
-Use **Preview Layers** to check the feet, loop and overhangs. A raised chin or tail may need **Supports**. Export the STL or choose **Save to Library** to keep the figure. Generating a model leaves your library unchanged.
+### Procedural Clay Sculpt
 
-### How the sculptor works
+Helium writes a JavaScript function body with loops, helpers, math and the [`s` builder](server/src/ai/sculpt/codeToolkit.ts). The [three executable examples](server/src/ai/sculpt/prompt.ts) show a pony with layered locks and a keyring, a seated cat with a recessed crown, and a unicorn with a spiral horn. This smaller example shows how to build a face with recessed eyes and curved ears.
 
-- A [sculpt blueprint](shared/types.ts) lists signed distance field (SDF) primitives in millimetres. Y points up from the bed at zero, +X points right and +Z points forward. Use ellipsoids, spheres, capsules, tapered rounded cones, toruses, rounded boxes, cones and cylinders. Set `mirrorX` on a part to reflect its shape and orientation.
-- The compiler combines parts in order with `smoothUnion` (default), `union`, `smoothSubtract`, `subtract` or `intersect`. The blend radius `k` defaults to 2.5 mm and accepts 0–18 mm. `flatBase` defaults to true and cuts a level contact patch. The [example designs](server/src/ai/sculpt/templates.ts) also supply the three examples in the [Gemini prompt](server/src/ai/sculpt/prompt.ts).
-- A cancellable Node worker skips empty and interior blocks, then runs Marching Cubes near the surface. Typical fine spacing is 0.45–0.6 mm. Larger or more complex shapes use a coarser grid to limit triangle count. The worker keeps the largest connected surface, checks manifold edges and vertices, applies three Taubin smoothing passes and fits the STL to the centered 96 × 106 × 96 mm printer envelope. Output stays below 500,000 triangles.
-- Primitive radii start at 0.7 mm and torus tubes at 1.8 mm. Deep cuts and scaling can still leave thin walls, so review small details in the layer preview.
+```js
+const pair = { mirrorX: true }
+s.ellipsoid([0, 13, 0], [17, 16, 13])
+s.splineTube([[8, 23, 0], [10, 33, -2], [8, 42, 1]], [5, 4, 2], pair)
+s.smoothSubtract(0.6).sphere([6, 16, 12], 3.6, pair)
+s.sphere([5.7, 16, 11], 3, { ...pair, k: 0.6 })
+```
 
-For API clients, send `{"style":"sculpt","prompt":"cute horse with a keyring loop"}` to `POST /api/ai/generate`, or use `POST /api/ai/generate-job` and poll `GET /api/ai/gen/:jobId`. A sculpt result includes `sculpt`, `stats` and a temporary `stlUrl`. The server keeps these binary STLs in memory for up to 15 minutes and evicts the oldest first at 64 MiB. Once loaded, the viewport holds its own copy for slicing, saving and export.
+- Work in millimetres with Y up, the bed at Y=0, +X right and +Z forward. Centred brushes take XYZ rotations in degrees. `mirrorX` reflects a whole brush, including a tilted cutter.
+- Use `sphere`, `ellipsoid`, `capsule`, `roundedCone`, `torus`, `roundedBox`, `cylinder`, `cone` and `prism`. Calls change one solid in order. Choose `union()`, `subtract()`, `intersect()` or their smooth variants `smoothUnion(k)`, `smoothSubtract(k)` and `smoothIntersect(k)`. The default smooth union blends over 2.5 mm.
+- `splineTube(points, radii, opts)` follows a Catmull–Rom curve. `bezierSweep(p0, p1, p2, p3, rStart, rEnd, steps, opts)` follows a cubic Bézier. Each tapered sweep blends as a single brush. `strandFan` and `hairCluster` spread wavy locks along a shared path. Local `twist` and `bend` warp the field before `grooves`, `wave` and `fbm` add relief near the surface.
+- A cancellable worker skips blocks away from the surface and runs Marching Cubes at a target of 156 cells along the longest axis. It drops detached shells, checks closed vertex links and winding, cuts a flat contact patch, applies three Taubin smoothing passes and centres the Z-up STL inside a 96 × 106 × 96 mm envelope. Large meshes use a coarser grid to stay below 500,000 triangles.
+- Radii start at 0.7 mm and loop wire radii at 1.8 mm. The worker estimates wall thickness from opposing faces **after scaling** and rejects substantial patches below about 1.2 mm. This sample can miss narrow details. Check feet, loops and overhangs in **Preview Layers** and enable **Supports** where needed.
+
+### Isolation and limits
+
+The server sends the program to a [one-shot child](server/src/ai/sculpt/codeSandbox.ts) with an empty environment and a private temporary directory. A Linux [seccomp filter](https://man7.org/linux/man-pages/man2/seccomp.2.html) restricts every child thread before compiling the program. It blocks opening files, creating sockets, launching programs and creating threads. If isolation cannot be installed, the child exits without running the program.
+
+The builder lives inside a frozen, null-prototype [Node VM context](https://nodejs.org/api/vm.html#vmconstantsdont_contextify) with deterministic randomness and no host objects, module loading, dynamic code generation or WebAssembly. The child has a 64 MiB old-space limit, a 1 GiB address-space limit, one CPU second and a 1.5 second wall timeout. The server validates the returned geometry independently and caps it at 1,536 primitives or sweep segments combined and 12 field modifiers. Only validated geometry reaches the mesh worker.
+
+### Polish with AI Vision
+
+Kid Mode and Full Studio default to one generation. In Full Studio, enable **Polish with AI Vision** for a Gemini clay design to request up to five reviews. Each review sends a 1024 × 1024 PNG to Gemini. A local [software rasterizer](server/src/ai/sculpt/multiviewRenderer.ts) draws four views with a depth buffer, key, fill and rim lighting. The top row shows the front and front-left. The bottom row shows the right side and elevated rear.
+
+![Four copper-clay views of the procedural pony example, rendered locally](docs/screenshots/procedural-pony.png)
+
+Helium scores the displayed version for silhouette and proportions, flow, detail and printability. It lists visible flaws and supplies a full revision. The [refinement loop](server/src/ai/sculpt/hillClimb.ts) checks and renders the revision before scoring it. It keeps the highest-scoring printable version and stops at 92/100, the round cap, or the time limit. If a review fails or times out, the best valid mesh already built remains available. The API Response Trace shows the scores, critiques and selected round. Reviews use additional Gemini calls.
+
+Both `POST /api/ai/generate` and `POST /api/ai/generate-job` accept this request. Poll queued work at `GET /api/ai/gen/:jobId` and cancel with `POST /api/ai/gen/:jobId/cancel`.
+
+```json
+{
+  "style": "sculpt",
+  "prompt": "cute horse with a keyring loop",
+  "refine": true,
+  "maxRounds": 5,
+  "timeLimitMs": 240000
+}
+```
+
+Omit `refine` for a single generation. Refinement accepts 5–8 total rounds and a budget of 1–600,000 ms, defaulting to five rounds and four minutes. Optional `referenceImageBase64` accepts a base64 PNG or JPEG, raw or a data URL, up to 10 million characters. With refinement enabled the reference goes to Gemini for generation and each review. A full five-round run normally uses six calls, including initial generation. The result includes `sculpt`, `stats`, a temporary `stlUrl` and, for Helium, `sculptHistory` with zero-based rounds, objective checks, timings and call counts. The in-memory STL cache holds up to 64 MiB for up to 15 minutes. Export the STL or choose **Save to Library** to keep it.
+
+### Benchmark the examples
+
+After `npm run build`, run the three example programs through the sandbox, mesher, renderer and built-in Balanced PLA slicer locally. This mode skips credentials, photos and Gemini.
+
+```bash
+node scripts/hillclimb-benchmark.mjs ./data/sculpt-examples --offline
+```
+
+To benchmark Helium, use a fresh output directory. The command below reads the Gemini key from `~/alana-3d-studio/data/settings.json` in read-only mode and makes billable requests. It sends the horse and Pikachu references from `~/alana-sculpt-work/horse_reference_photo.jpg` and `~/alana-sculpt-work/pikachu_reference.png`. The other two prompts are “cat wearing a crown” and “unicorn”. The Pikachu example is for personal home use.
+
+```bash
+node scripts/hillclimb-benchmark.mjs ./data/sculpt-benchmark --rounds 5 --time-limit-ms 240000
+```
+
+Each prompt directory contains round PNGs and JSON, `history.json`, `best.stl`, `best.png`, `checks.json` and `slice.json` with layers, estimated time, filament and warnings. The root `summary.json` records the total Helium calls. Slicing stays local and the CLI has no printer connection.
 
 ## Optional AI Upgrades (In Grown-ups → AI & Keys)
 

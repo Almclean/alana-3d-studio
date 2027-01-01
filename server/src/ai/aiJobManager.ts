@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { AiGenerateResponse, AiGenJobStatus, AiGenPhase, AiStyle } from '../../../shared/types.js';
+import type { AiGenerateResponse, AiGenJobStatus, AiGenPhase, AiStyle, SculptOptions } from '../../../shared/types.js';
 import { generateWithAi } from './llmGenerator.js';
 import { hasMesh3dProvider, startMesh3dJob } from './mesh3dApi.js';
 
@@ -75,6 +75,7 @@ export function startAiGenerationJob(
   prompt: string,
   style: AiStyle,
   useMesh3d = false,
+  options: SculptOptions = {},
 ): AiGenJobStatus {
   pruneJobs();
   const jobId = randomUUID();
@@ -161,7 +162,7 @@ export function startAiGenerationJob(
             entry.job.outputTokens = Math.max(entry.job.outputTokens, delta.outputTokens);
           }
         },
-      });
+      }, options);
 
       if (controller.signal.aborted || entry.job.status === 'cancelled') return;
 

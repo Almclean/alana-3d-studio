@@ -1,12 +1,13 @@
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import QRCode from 'qrcode';
-import type { AppSettingsUpdate, MaterialId, PrintPresetId, SliceSettings } from '../../../shared/types.js';
+import type { AppSettingsUpdate, MaterialId, PrintPresetId, SculptOptions, SliceSettings } from '../../../shared/types.js';
 import { routeAiStyle, wantsLettering } from '../../../shared/aiStyle.js';
 import { createSliceSettings, MATERIALS, PRINT_PRESETS } from '../../../shared/presets.js';
 import { cancelAiGenerationJob, getAiGenerationJob, startAiGenerationJob } from '../ai/aiJobManager.js';
 import { generateWithAi, listAvailableGeminiModels, testGeminiConnection } from '../ai/llmGenerator.js';
 import { hasMesh3dProvider, pollMesh3dJob, startMesh3dJob } from '../ai/mesh3dApi.js';
+import { referenceImage } from '../ai/sculpt/hillClimb.js';
 import { getSculptMesh } from '../ai/sculpt/service.js';
 import { sanitizeBlueprint } from '../ai/blueprintSchema.js';
 import { getPublicSettings, loadSettings, saveSettings, updateSettings } from '../config/settingsStore.js';
@@ -54,7 +55,18 @@ function generationRequest(req: Request) {
   const prompt = String(req.body?.prompt || '').trim();
   const useMesh3d = Boolean(req.body?.useMesh3d) && !wantsLettering(prompt);
   const style = routeAiStyle(prompt, req.body?.style ?? (useMesh3d ? 'blueprint' : undefined));
-  return { prompt, style, useMesh3d };
+  const options: SculptOptions = {};
+  if (style === 'sculpt' && req.body?.refine === true) {
+    options.refine = true;
+    const { maxRounds, timeLimitMs, referenceImageBase64 } = req.body;
+    if (maxRounds !== undefined && (!Number.isInteger(maxRounds) || maxRounds < 5 || maxRounds > 8)) return null;
+    if (timeLimitMs !== undefined && (!Number.isInteger(timeLimitMs) || timeLimitMs < 1 || timeLimitMs > 600_000)) return null;
+    if (referenceImageBase64 !== undefined) {
+      try { referenceImage(referenceImageBase64); } catch { return null; }
+    }
+    Object.assign(options, { maxRounds, timeLimitMs, referenceImageBase64 });
+  }
+  return { prompt, style, useMesh3d, options };
 }
 
 export interface ApiRouterOptions {
@@ -131,7 +143,9 @@ export function createApiRouter(
   // --- AI Generation ---
   router.post('/ai/generate', async (req, res) => {
     try {
-      const { prompt, style, useMesh3d } = generationRequest(req);
+      const request = generationRequest(req);
+      if (!request) { res.status(400).json({ error: 'Invalid AI Vision options.' }); return; }
+      const { prompt, style, useMesh3d, options } = request;
       if (!prompt) {
         res.status(400).json({ error: 'Type an idea first — like "cute cat wearing a crown"!' });
         return;
@@ -152,7 +166,9 @@ export function createApiRouter(
         }
       }
 
-      const out = await generateWithAi(prompt, style);
+      const controller = new AbortController();
+      res.once('close', () => { if (!res.writableEnded) controller.abort(); });
+      const out = await generateWithAi(prompt, style, { signal: controller.signal }, options);
       res.json(out);
     } catch (e) {
       res.status(500).json({ error: e instanceof Error ? e.message : 'AI generation failed' });
@@ -214,12 +230,14 @@ export function createApiRouter(
   });
 
   router.post('/ai/generate-job', (req, res) => {
-    const { prompt, style, useMesh3d } = generationRequest(req);
+    const request = generationRequest(req);
+    if (!request) { res.status(400).json({ error: 'Invalid AI Vision options.' }); return; }
+    const { prompt, style, useMesh3d, options } = request;
     if (!prompt) {
       res.status(400).json({ error: 'Type an idea first — like "cute cat wearing a crown"!' });
       return;
     }
-    const job = startAiGenerationJob(prompt, style, useMesh3d);
+    const job = startAiGenerationJob(prompt, style, useMesh3d, options);
     res.status(202).json({ jobId: job.jobId, job });
   });
 

@@ -138,7 +138,7 @@ export interface Blueprint3D {
   parts: BlueprintPart[];
 }
 
-export type SculptOperation = 'smoothUnion' | 'union' | 'smoothSubtract' | 'subtract' | 'intersect';
+export type SculptOperation = 'smoothUnion' | 'union' | 'smoothSubtract' | 'subtract' | 'intersect' | 'smoothIntersect';
 
 /** Y-up millimetres. Endpoints are in world coordinates. Euler angles are XYZ degrees. */
 export type SculptPart = {
@@ -147,9 +147,11 @@ export type SculptPart = {
   k?: number;
   mirrorX?: boolean;
 } & (
+  | { type: 'sweep'; points: Vec3[]; radii: number[] }
   | { type: 'capsule'; a: Vec3; b: Vec3; radius: number }
   | { type: 'roundedCone'; a: Vec3; b: Vec3; r1: number; r2: number }
   | ({ position: Vec3; rotation?: Vec3 } & (
+    | { type: 'prism'; sides: number; radius: number; height: number }
     | { type: 'ellipsoid'; radii: Vec3 }
     | { type: 'sphere'; radius: number }
     | { type: 'torus'; radius: number; tube: number }
@@ -158,12 +160,22 @@ export type SculptPart = {
   ))
 );
 
+export interface SculptLayer {
+  type: 'twist' | 'bend' | 'grooves' | 'fbm' | 'wave';
+  center: Vec3;
+  radius: number;
+  amplitude: number; // mm of relief, or degrees for twist/bend
+  direction: Vec3;
+  period: number;
+}
+
 export interface SculptBlueprint {
   title: string;
   description: string;
   suggestedColor: string;
   flatBase: boolean;
   parts: SculptPart[];
+  layers?: SculptLayer[];
 }
 
 export interface VoxelModel {
@@ -326,12 +338,51 @@ export interface LibraryItem {
 
 export type AiStyle = 'sculpt' | 'blueprint' | 'voxel' | 'doodle';
 
+export interface SculptOptions {
+  refine?: boolean;
+  maxRounds?: number;
+  timeLimitMs?: number;
+  referenceImageBase64?: string;
+}
+
+export interface SculptChecks extends Pick<MeshStats, 'fitsBed' | 'triangleCount' | 'dimensionsMm' | 'overhangPercent'> {
+  watertight: boolean;
+  singleBody: boolean;
+  flatBase: boolean;
+  baseAreaMm2: number;
+  minFeature: boolean;
+  thinAreaMm2: number;
+  valid: boolean;
+}
+
+export interface SculptRound {
+  round: number;
+  score: number | null;
+  subScores?: { silhouette: number; flow: number; detail: number; printability: number };
+  critique: string[];
+  checks?: SculptChecks;
+  error?: string;
+  elapsedMs: number;
+  meshMs?: number;
+  renderMs?: number;
+  apiCalls: number;
+}
+
+export interface SculptHistory {
+  rounds: SculptRound[];
+  bestRound: number | null;
+  apiCalls: number;
+  elapsedMs: number;
+  stop: 'single' | 'score' | 'rounds' | 'timeout' | 'invalid' | 'provider';
+}
+
 export interface AiGenerateResponse {
   mode: AiStyle | 'job';
   engine: 'offline' | 'gemini' | 'openai' | 'meshy' | 'tripo';
   model?: string;
   note?: string;
   sculpt?: SculptBlueprint;
+  sculptHistory?: SculptHistory;
   stlUrl?: string;
   stats?: MeshStats;
   blueprint?: Blueprint3D;

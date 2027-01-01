@@ -4,6 +4,8 @@ import type {
   AiGenPhase,
   AiStyle,
   SculptBlueprint,
+  SculptHistory,
+  SculptOptions,
   Blueprint3D,
   DoodleModel,
   GeminiModelsResponse,
@@ -13,9 +15,10 @@ import type {
 } from '../../../shared/types.js';
 import { routeAiStyle, wantsLettering } from '../../../shared/aiStyle.js';
 import { sanitizeSculpt } from './sculpt/schema.js';
-import { generateSculptMesh } from './sculpt/service.js';
+import { cacheMesh, generateSculptMesh } from './sculpt/service.js';
 import { composeOfflineSculpt } from './sculpt/templates.js';
-import { SCULPT_SYSTEM_PROMPT } from './sculpt/prompt.js';
+import { SCULPT_JSON_PROMPT } from './sculpt/prompt.js';
+import { runHillClimb, type Helium, type InlineImage } from './sculpt/hillClimb.js';
 import { loadSettings } from '../config/settingsStore.js';
 import { sanitizeBlueprint, sanitizeDoodleModel, sanitizeVoxelModel } from './blueprintSchema.js';
 import { composeOfflineBlueprint, composeOfflineDoodle, composeOfflineVoxel } from './offlineComposer.js';
@@ -222,6 +225,7 @@ type SingleGeminiResult =
 interface SingleGeminiParams {
   apiKey: string;
   modelId: string;
+  sculptImages?: InlineImage[];
   systemPrompt: string;
   userPrompt: string;
   stream: boolean;
@@ -289,6 +293,9 @@ async function callGeminiSingleModel(params: SingleGeminiParams): Promise<Single
   const send = async (configMode: GeminiConfigMode) => {
     resetIdleTimer();
     const body = buildGeminiBody(modelId, systemPrompt, userPrompt, configMode, thinkingLevel, includeThoughts, params.maxOutputTokens);
+    if (params.sculptImages?.length) {
+      body.contents = [{ parts: [{ text: userPrompt }, ...params.sculptImages.map(inlineData => ({ inlineData }))] }];
+    }
     return fetch(url, {
       method: 'POST',
       headers: {
@@ -304,6 +311,12 @@ async function callGeminiSingleModel(params: SingleGeminiParams): Promise<Single
     let configMode: GeminiConfigMode = 'full';
     let res = await send(configMode);
 
+    // Sculpt reviews must always use HIGH and count each outbound call.
+    // Never downgrade or retry a model request behind the loop's back.
+    if (params.sculptImages && !res.ok) {
+      await res.body?.cancel();
+      return { ok: false, status: res.status, message: 'Helium sculpt request failed.' };
+    }
     for (let step = 0; step < 2 && !res.ok; step++) {
       const msg = await parseApiError(res, 'Gemini');
       if (configMode === 'full' && isThinkingConfigError(res.status, msg)) {
@@ -345,7 +358,7 @@ async function callGeminiSingleModel(params: SingleGeminiParams): Promise<Single
         } else {
           if (!sawOutput) {
             sawOutput = true;
-            callbacks?.onTrace?.('streaming', `Receiving 3D model blueprint from ${modelId}…`, { engine: 'gemini', model: modelId });
+            callbacks?.onTrace?.('streaming', `Receiving design from ${modelId}…`, { engine: 'gemini', model: modelId });
           }
           answerText += p.text;
           callbacks?.onChunk?.({ outputDelta: p.text });
@@ -706,15 +719,29 @@ async function callOpenAI(
   }
 }
 
+export function heliumClient(apiKey: string, callbacks?: AiGenerationCallbacks): Helium {
+  return async ({ system, text, images, thinkingLevel, signal }) => {
+    const result = await callGeminiSingleModel({
+      apiKey: apiKey.trim(), modelId: 'gemini-helium',
+      systemPrompt: system, userPrompt: text, sculptImages: images, stream: true,
+      thinkingLevel: mapThinkingLevel(thinkingLevel), includeThoughts: false, maxOutputTokens: 32_768,
+      totalTimeoutMs: 240_000, idleTimeoutMs: 120_000, callbacks: { ...callbacks, signal },
+    });
+    if (!result.ok) throw new Error('Helium sculpt request failed.');
+    return result.text;
+  };
+}
+
 export async function generateWithAi(
   prompt: string,
   requestedStyle: AiStyle,
   callbacks?: AiGenerationCallbacks,
+  options: SculptOptions = {},
 ): Promise<AiGenerateResponse> {
   const settings = loadSettings();
   const style = routeAiStyle(prompt, requestedStyle);
   const sysPrompt = {
-    sculpt: SCULPT_SYSTEM_PROMPT,
+    sculpt: SCULPT_JSON_PROMPT,
     blueprint: BLUEPRINT_SYSTEM_PROMPT,
     voxel: VOXEL_SYSTEM_PROMPT,
     doodle: DOODLE_SYSTEM_PROMPT,
@@ -726,7 +753,33 @@ export async function generateWithAi(
     return { mode: 'sculpt', engine, model, sculpt, ...mesh };
   };
 
+  let sculptHistory: SculptHistory | undefined;
   const tryProvider = async (engine: 'gemini' | 'openai', key: string): Promise<AiGenerateResponse | null> => {
+    if (engine === 'gemini' && style === 'sculpt') {
+      const model = 'gemini-helium';
+      const { best, history } = await runHillClimb(prompt, options, heliumClient(key, callbacks), {
+        signal: callbacks?.signal,
+        onStep(round, step) {
+          const message = step === 'mesh' ? 'Sculpting, checking and rendering four views'
+            : step === 'review' ? 'Reviewing the four views with Helium Vision' : 'Designing with Gemini Helium';
+          callbacks?.onTrace?.(step === 'mesh' ? 'meshing' : 'connecting',
+            `${message} · round ${round + 1}…`, { engine, model });
+        },
+        onRound(round) {
+          if (round.score !== null) {
+            callbacks?.onTrace?.('parsing', `Round ${round.round + 1} scored ${round.score}/100${round.checks?.valid ? '.' : ' but failed print checks.'}`);
+          }
+        },
+      });
+      sculptHistory = history;
+      if (!best) return null;
+      return {
+        mode: 'sculpt', engine, model, sculpt: best.sculpt, stats: best.stats,
+        stlUrl: cacheMesh(best.stl), sculptHistory,
+        note: history.stop === 'provider' || history.stop === 'timeout'
+          ? 'AI Vision stopped early. Kept the best printable sculpt available.' : undefined,
+      };
+    }
     const { text: rawText, model } = engine === 'gemini'
       ? await callGemini(key, sysPrompt, prompt, {
         preferredModel: settings.geminiModel,
@@ -766,7 +819,9 @@ export async function generateWithAi(
     try {
       const result = await tryProvider(provider, provider === 'gemini' ? settings.geminiApiKey : settings.openaiApiKey);
       if (result) return result;
-      fallbackNote = `${label} returned an invalid blueprint. Used the built-in Smart Composer.`;
+      fallbackNote = style === 'sculpt'
+        ? `${label} could not finish a printable sculpt. Used the built-in Smart Composer.`
+        : `${label} returned an invalid blueprint. Used the built-in Smart Composer.`;
     } catch (e) {
       if (callbacks?.signal?.aborted || isAbortError(e)) throw makeAbortError();
       // Avoid exposing raw provider errors or JSON fragments in job traces.
@@ -779,7 +834,7 @@ export async function generateWithAi(
 
   if (style === 'sculpt') {
     const result = await meshSculpt(composeOfflineSculpt(prompt), 'offline');
-    return { ...result, note: fallbackNote };
+    return { ...result, note: fallbackNote, sculptHistory };
   }
   if (style === 'voxel') {
     const voxel: VoxelModel = composeOfflineVoxel(prompt);

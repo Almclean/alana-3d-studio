@@ -6,8 +6,9 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch --tsconfig tsconfig.dev.json src/index.ts",
-    "build": "tsc -p tsconfig.json",
-    "start": "node dist/server/src/index.js"
+    "build": "tsc -p tsconfig.json && node sculpt-sandbox/build.mjs",
+    "start": "node dist/server/src/index.js",
+    "predev": "node sculpt-sandbox/build.mjs"
   },
   "dependencies": {
     "clipper2-js": "^1.2.4",

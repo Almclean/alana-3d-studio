@@ -6,7 +6,7 @@ import type { AiGenJobStatus, AiStyle, AppSettingsPublic } from '@shared/types';
 interface AiMakerPanelProps {
   settings: AppSettingsPublic | null;
   aiJob: AiGenJobStatus | null;
-  onStartJob: (prompt: string, style: AiStyle, useMesh3d?: boolean) => Promise<void>;
+  onStartJob: (prompt: string, style: AiStyle, useMesh3d?: boolean, refine?: boolean) => Promise<void>;
   onCancelJob: () => void;
   onToast: (msg: string, tone?: 'info' | 'success' | 'error') => void;
   currentPrompt: string;
@@ -42,7 +42,7 @@ function getPhaseLabel(job: AiGenJobStatus): string {
   const modelName = job.model || job.engine || 'AI';
   switch (job.phase) {
     case 'thinking': return `Thinking with ${modelName}…`;
-    case 'streaming': return `Sculpting 3D blueprint with ${modelName}…`;
+    case 'streaming': return `Sculpting with ${modelName}…`;
     case 'meshing': return 'Blending clay and checking the surface…';
     case 'parsing': return 'Checking geometry & printability…';
     case 'fallback': return 'Switching to Smart Composer…';
@@ -64,6 +64,7 @@ export function AiMakerPanel({
 }: AiMakerPanelProps) {
   const [prompt, setPrompt] = useState(currentPrompt || 'Cute cat wearing a crown');
   const [style, setStyle] = useState<AiStyle>('sculpt');
+  const [refine, setRefine] = useState(false);
   const [traceOpen, setTraceOpen] = useState(false);
 
   useEffect(() => {
@@ -79,7 +80,9 @@ export function AiMakerPanel({
   const busy = aiJob?.status === 'running';
   const hasCloudLlm = Boolean(settings?.aiKeys.gemini || settings?.aiKeys.openai);
   const hasMesh3d = Boolean(settings?.aiKeys.meshy || settings?.aiKeys.tripo);
-  const engineLabel = hasCloudLlm
+  const canPolish = settings?.aiKeys.gemini && routeAiStyle(prompt, style) === 'sculpt';
+  const history = aiJob?.result?.sculptHistory;
+  const engineLabel = canPolish ? 'Gemini Helium' : hasCloudLlm
     ? settings?.aiKeys.gemini ? `Gemini (${settings.geminiModel || 'gemini-helium'})` : 'OpenAI + Smart Composer'
     : 'Built-in Smart Composer';
 
@@ -89,7 +92,8 @@ export function AiMakerPanel({
       onToast('Type an idea first — like "cute cat wearing a crown"!', 'error');
       return;
     }
-    await onStartJob(clean, routeAiStyle(clean, targetStyle), useMesh3d);
+    const routed = routeAiStyle(clean, targetStyle);
+    await onStartJob(clean, routed, useMesh3d, refine && Boolean(canPolish) && routed === 'sculpt');
   };
 
   const onRemix = (suffix: string) => void runGenerate(`${prompt} ${suffix}`);
@@ -170,6 +174,18 @@ export function AiMakerPanel({
           )}
         </fieldset>
 
+        {canPolish && (
+          <div className="field">
+            <label className="check-row">
+              <input type="checkbox" checked={refine} disabled={busy} onChange={e => setRefine(e.target.checked)} />
+              <span>Polish with AI Vision</span>
+            </label>
+            <span className="field-hint">
+              Send four views to Gemini for up to five reviews. Uses extra API calls and can take four minutes.
+            </span>
+          </div>
+        )}
+
         <button type="submit" className="btn btn-primary" disabled={busy}>
           <Wand2 size={18} aria-hidden="true" />
           {busy ? 'Thinking & Building…' : 'Create 3D Model'}
@@ -209,13 +225,13 @@ export function AiMakerPanel({
           </div>
 
           <div className="thinking-snippet">
-            {aiJob.phase === 'meshing' ? 'Building your printable model on the studio server…' : thoughtSnippet || 'Waiting for first response from API…'}
+            {aiJob.phase === 'meshing' ? 'Building your printable model on the studio server…' : thoughtSnippet || aiJob.trace.at(-1)?.message || 'Waiting for first response from API…'}
           </div>
 
           <div className="thinking-metrics">
             <span className="badge info">Chunks: {aiJob.chunksReceived}</span>
             {aiJob.thoughtTokens > 0 && <span className="badge cobalt">Thoughts: {aiJob.thoughtTokens} tok</span>}
-            {aiJob.outputChars > 0 && <span className="badge ok">Blueprint: {aiJob.outputChars} chars</span>}
+            {aiJob.outputChars > 0 && <span className="badge ok">Output {aiJob.outputChars} chars</span>}
           </div>
         </div>
       )}
@@ -251,6 +267,20 @@ export function AiMakerPanel({
                 </div>
               ))}
             </div>
+
+            {history && (
+              <div className="field">
+                <span className="stat-label">{history.apiCalls} Helium {history.apiCalls === 1 ? 'call' : 'calls'}</span>
+                {history.rounds.map(round => (
+                  <div key={round.round}>
+                    <strong>Round {round.round + 1}{round.score !== null && ` · ${round.score}/100`}
+                      {round.round === history.bestRound && ' · selected'}
+                    </strong>
+                    <div>{round.error || round.critique.join(' ')}</div>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {aiJob.thoughtText && (
               <div className="field" style={{ gap: '0.25rem' }}>

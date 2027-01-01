@@ -75,17 +75,17 @@ export const api = {
 
   getNetworkInfo: () => jsonFetch<{ urls: string[]; primaryUrl: string; qrDataUrl: string }>('/api/network/info'),
 
-  aiGenerate: (prompt: string, style: AiStyle, useMesh3d = false) =>
+  aiGenerate: (prompt: string, style: AiStyle, useMesh3d = false, refine = false) =>
     jsonFetch<AiGenerateResponse>('/api/ai/generate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt, style, useMesh3d }),
+      body: JSON.stringify({ prompt, style, useMesh3d, refine }),
     }),
-  startAiJob: (prompt: string, style: AiStyle, useMesh3d = false) =>
+  startAiJob: (prompt: string, style: AiStyle, useMesh3d = false, refine = false) =>
     jsonFetch<{ jobId: string; job: AiGenJobStatus }>('/api/ai/generate-job', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt, style, useMesh3d }),
+      body: JSON.stringify({ prompt, style, useMesh3d, refine }),
     }),
   getSculptStl: async (url: string) => {
     const res = await fetch(url);

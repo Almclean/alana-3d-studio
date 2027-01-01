@@ -360,6 +360,7 @@ export function App() {
     prompt: string,
     style: AiStyle,
     useMesh3d = false,
+    refine = false,
   ) => {
     const clean = prompt.trim();
     if (!clean) return;
@@ -374,7 +375,7 @@ export function App() {
     setCurrentPrompt(clean);
     aiJobStartClientRef.current = Date.now();
     try {
-      const { jobId, job } = await api.startAiJob(clean, style, useMesh3d);
+      const { jobId, job } = await api.startAiJob(clean, style, useMesh3d, refine);
       activeAiJobIdRef.current = jobId;
       setAiJob(job);
 
